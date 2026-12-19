@@ -1,6 +1,6 @@
 # Hướng dẫn đọc sally-lab (khoảng 2,5 giờ)
 
-37 file Java chính, 9 file test. Đọc theo thứ tự dưới đây; mỗi file có chú thích giải thích "vì sao" ngay trong code.
+39 file Java chính, 10 file test. Đọc theo thứ tự dưới đây; mỗi file có chú thích giải thích "vì sao" ngay trong code.
 
 ## 1. Năm ý cần nhớ
 
@@ -40,7 +40,7 @@
 
 ### L1. Mở form (đọc nhiều)
 
-`SurveyController#get` → `SurveyCache#get`: Caffeine → MongoDB. Sau đó `StatsCounter#viewed` tăng `views` và thêm
+`SurveyController#get` → `SurveyCache#get` → cache `surveys` của bean chung `LocalCaches` (Caffeine) → MongoDB. Sau đó `StatsCounter#viewed` tăng `views` và thêm
 userId vào HyperLogLog. Lỗi Redis ở bước đếm chỉ được log.
 
 Test: `SurveyCacheTest`.
@@ -108,7 +108,7 @@ Test: `RateLimitTest`.
 |---|---|---|
 | 1 | `application.yml` | Ý nghĩa từng TTL |
 | 2 | `survey/Survey`, `Question` | Vì sao một document cho cả form |
-| 3 | `survey/SurveyCache` | Toàn bộ javadoc đầu class: vì sao một tầng là đủ; `get` gộp tải |
+| 3 | `cache/LocalCaches`, `cache/LocalCache`, `survey/SurveyCache` | Bean cache chung: cấu hình theo tên, metrics, gộp tải, cache kết quả rỗng; vì sao một tầng là đủ |
 | 4 | `survey/SurveyAdminService` | Chỉ sửa lúc DRAFT: bất biến thay cho xóa cache |
 | 5 | `response/SurveyResponse` | Vì sao `_id = surveyId:userId`; ghi phân tán |
 | 6 | `response/AnswerWrites` | Điều kiện seq làm ghi giao hoán, idempotent; `bulkWrite` không theo thứ tự |
@@ -138,7 +138,8 @@ Test: `RateLimitTest`.
 | `RewardService#initialize`: đặt còn lại = số suất (không trừ người đã trúng) | `whenRedisLosesTheQuota_...` |
 | `ResponseService#start`: luôn gọi `counter.started` (bỏ kiểm tra `getUpsertedId`) | `manyConcurrentStarts_...` (đếm 20 thay vì 1) |
 | `ResponseService#submit`: bỏ nhánh `status == SUBMITTED` và bỏ điều kiện `IN_PROGRESS` | `submit_twice_...` (đếm 2) |
-| `SurveyCache#loadFromMongo`: bỏ `defaultIfEmpty` (không cache "không có") | `unknownSurvey_isCachedAsNotFound_...` |
+| `LocalCache#get`: bỏ `defaultIfEmpty` (không cache "không có") | `LocalCachesTest.emptyResult_isCachedToo`, `unknownSurvey_isCachedAsNotFound_...` |
+| `LocalCache#get`: bỏ `cache.get(key, ...)`, gọi thẳng loader | `LocalCachesTest.concurrentMisses_...` (100 lần tải thay vì 1) |
 | `SurveyAdminService#update`: bỏ điều kiện `status = DRAFT` | `openSurvey_cannotBeEdited_...`, `draftSurvey_canBeEdited_...` |
 | `SurveyAdminService#modify`: bỏ `cache.evict` | `closingASurvey_...` (vẫn nhận câu trả lời sau khi đóng, tới khi hết TTL) |
 | `SurveyAdminService#open`: bỏ `cache.warmUp` | `openSurvey_isServedFromCache_...` (khảo sát chưa nằm sẵn trong cache, xóa khỏi DB là 404) |

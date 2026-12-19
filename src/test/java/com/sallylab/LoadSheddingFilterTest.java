@@ -68,7 +68,7 @@ class LoadSheddingFilterTest {
     }
 
     private static LoadSheddingFilter filter(int maxInFlight, Duration timeout) {
-        return new LoadSheddingFilter(new SallyProperties(null, null, null, null,
+        return new LoadSheddingFilter(new SallyProperties(null, null, null,
                 new SallyProperties.Protection(maxInFlight, timeout, null)));
     }
 

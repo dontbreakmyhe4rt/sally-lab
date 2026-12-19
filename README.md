@@ -35,6 +35,7 @@ mọi request ─► LoadSheddingFilter (quá N request đang xử lý → 503; 
 | Bài toán | Vì sao khó | Cách giải trong lab | File |
 |---|---|---|---|
 | Hàng chục nghìn người đọc một form | Mọi request đọc cùng một document; cache hết hạn là dồn xuống DB | Cache trong JVM (Caffeine), gộp tải cùng key, cache kết quả rỗng, nạp sẵn khi mở khảo sát. Không dùng Redis cho cache này: một key trên một node sẽ thành hot key | `survey/SurveyCache` |
+| Mỗi nơi tự dựng cache riêng | TTL rải rác trong code, cache không giới hạn làm đầy heap, không biết tỉ lệ trúng | Một bean `LocalCaches` tạo mọi cache theo tên khai báo trong `sally.cache.specs`; bắt buộc `max-size`; tự đăng ký metrics `cache.gets{cache=...}` | `cache/LocalCaches`, `cache/LocalCache` |
 | Sửa form khi đang có cache | Cache lệch DB | **Không cho sửa khi đã mở** (chỉ sửa lúc DRAFT): nội dung bất biến thì cache không bao giờ cũ. Chỉ trạng thái mở/đóng còn đổi, các instance thấy trễ tối đa 5 giây | `SurveyAdminService#update` |
 | Mỗi lần chọn đáp án là một lần ghi | Số lần ghi gấp hàng chục lần số người | Mỗi bài làm một document; lưu một câu = một `$set` một trường, có điều kiện | `response/ResponseService` |
 | Request đến sai thứ tự | Đáp án cũ đè đáp án mới | `seq` do client tăng dần; chỉ ghi khi seq mới lớn hơn | `ResponseService#saveAnswer` |
@@ -91,6 +92,9 @@ k6 run -e BASE=http://localhost:8080 -e SURVEY=<surveyId> load/survey-burst.js
 
 | Test | Chứng minh |
 |---|---|
+| `LocalCachesTest.concurrentMisses_forTheSameKey_callTheLoaderOnce` | 100 request cùng key lúc cache trống chỉ tải 1 lần |
+| `LocalCachesTest.emptyResult_isCachedToo` / `failedLoad_isNotCached` | Cache cả "không có", không cache lỗi |
+| `LocalCachesTest.everyCache_publishesMetrics_taggedWithItsName` | Mọi cache có metrics trúng/trượt |
 | `SurveyCacheTest.openSurvey_isServedFromCache_evenAfterItIsGoneFromTheDatabase` | Đọc form không chạm DB |
 | `SurveyCacheTest.openSurvey_cannotBeEdited_soCachedCopiesAreNeverStale` | Đã mở thì không sửa được: cache không bao giờ cũ |
 | `SurveyCacheTest.draftSurvey_canBeEdited_andIsFrozenOnceOpened` | Sửa được lúc DRAFT, mở rồi thì khóa |

@@ -41,6 +41,12 @@ Dữ liệu **nhỏ, đọc cực nhiều, ai đọc cũng như nhau, và bất 
 > "Tôi từng làm 2 tầng, đo lại thì tầng Redis không đem lại gì: DB chỉ nhận vài lần đọc mỗi giây. Phần khó thật là xóa
 > cache, và tôi bỏ được nó bằng cách cho dữ liệu bất biến. Cache dễ nhất là cache của dữ liệu không bao giờ đổi."
 
+**Tổ chức trong code:** mọi cache trong JVM đi qua MỘT bean `LocalCaches`: khai báo theo tên trong `sally.cache.specs`
+(TTL, `max-size` bắt buộc), tự có metrics `cache.gets{cache=surveys, result=hit|miss}`, gộp tải và cache kết quả rỗng
+viết một lần trong `LocalCache`. Lý do: cache không giới hạn là nguồn rò bộ nhớ kinh điển, và không đo tỉ lệ trúng thì
+không biết cache có đang làm việc không. Không dùng `@Cacheable` vì với Mono, gộp tải và kết quả rỗng nằm khuất trong
+proxy, khó thấy và khó test.
+
 Phân biệt với phía ghi: cache trong JVM chỉ giải bài toán **đọc**. Câu trả lời của người dùng thì cần chỗ dùng chung và
 bền (Redis Stream rồi MongoDB): gom trong bộ nhớ JVM thì instance chết là mất, và instance khác không đọc được bản nháp.
 

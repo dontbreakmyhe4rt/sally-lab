@@ -78,14 +78,14 @@ public class SurveyAdminService {
 
     /**
      * Mở khảo sát, nạp sẵn cache và số suất quà, để đợt truy cập đầu tiên không dồn xuống DB. Từ đây nội dung bất biến.
-     * Instance khác thấy trạng thái OPEN sau tối đa {@code sally.cache.ttl}.
+     * Instance khác thấy trạng thái OPEN sau tối đa TTL của cache {@code surveys}.
      */
     public Mono<Survey> open(String id) {
         return modify(id, statusUpdate(SurveyStatus.OPEN))
                 .flatMap(survey -> cache.warmUp(id).then(rewards.prepare(survey)).thenReturn(survey));
     }
 
-    /** Đóng khảo sát. Instance khác có thể nhận thêm câu trả lời tối đa {@code sally.cache.ttl} sau đó (xem SurveyCache). */
+    /** Đóng khảo sát. Instance khác có thể nhận thêm câu trả lời tối đa TTL của cache {@code surveys} sau đó (xem SurveyCache). */
     public Mono<Survey> close(String id) {
         return modify(id, statusUpdate(SurveyStatus.CLOSED));
     }

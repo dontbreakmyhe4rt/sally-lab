@@ -76,7 +76,7 @@ class SurveyCacheTest extends IntegrationTestBase {
 
         web.post().uri("/admin/surveys/{id}/close", id).exchange().expectStatus().isOk();
 
-        // Instance này bỏ bản cache của mình ngay khi đóng. (Instance khác thấy sau tối đa sally.cache.ttl.)
+        // Instance này bỏ bản cache của mình ngay khi đóng. (Instance khác thấy sau tối đa TTL của cache.)
         answer(id, user, "q1", "\"A\"", 1).expectStatus().isEqualTo(409);
     }
 

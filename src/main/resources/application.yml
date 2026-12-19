@@ -22,11 +22,18 @@ spring:
 
 sally:
   cache:
-    # Caffeine trong JVM, cho định nghĩa khảo sát (bất biến khi đã mở). TTL chỉ quyết định các instance thấy việc
-    # mở/đóng khảo sát trễ tối đa bao lâu, và bao lâu mỗi instance đọc lại MongoDB một lần cho mỗi khảo sát.
-    # Id không tồn tại cũng được cache với cùng TTL (chống penetration).
-    ttl: 5s
-    max-size: 10000
+    # Mọi cache trong JVM (Caffeine) của ứng dụng, theo tên; tạo bởi bean LocalCaches. Cache nào cũng phải có giới hạn.
+    specs:
+      # Định nghĩa khảo sát (bất biến khi đã mở). TTL chỉ quyết định các instance thấy việc mở/đóng khảo sát trễ tối đa
+      # bao lâu, và bao lâu mỗi instance đọc lại MongoDB một lần cho mỗi khảo sát. Id không tồn tại cũng được cache.
+      surveys:
+        ttl: 5s
+        max-size: 10000
+      # Cờ "hết suất quà": các request bấm sau đó trả lời ngay, không gọi Redis. Hết hạn để suất được trả lại (ghi
+      # MongoDB lỗi) vẫn có người nhận.
+      reward-sold-out:
+        ttl: 10s
+        max-size: 10000
   stats:
     # Bộ đếm sống trên Redis; định kỳ chép tổng sang MongoDB để báo cáo và để không mất khi Redis mất dữ liệu.
     flush-interval-ms: 5000
@@ -49,9 +56,6 @@ sally:
     max-deliveries: 10
     # Bản nháp trên Redis. Hết hạn cũng không sao: lần lưu sau dựng lại từ MongoDB.
     draft-ttl: 24h
-  reward:
-    # Hết suất thì nhớ trong JVM chừng này, các request sau trả lời ngay không cần gọi Redis.
-    sold-out-cache-ttl: 10s
   protection:
     # Quá chừng này request đang xử lý cùng lúc trên một instance thì trả 503 ngay (load shedding).
     max-in-flight: 2000

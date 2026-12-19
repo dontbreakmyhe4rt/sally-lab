@@ -1,16 +1,13 @@
 package com.sallylab.survey;
 
-import com.github.benmanes.caffeine.cache.AsyncCache;
-import com.github.benmanes.caffeine.cache.Caffeine;
-import com.sallylab.config.SallyProperties;
+import com.sallylab.cache.LocalCache;
+import com.sallylab.cache.LocalCaches;
 import org.springframework.data.mongodb.core.ReactiveMongoTemplate;
 import org.springframework.stereotype.Component;
 import reactor.core.publisher.Mono;
 
-import java.util.Optional;
-
 /**
- * Cache định nghĩa khảo sát, MỘT tầng trong JVM (Caffeine):
+ * Cache định nghĩa khảo sát, MỘT tầng trong JVM: cache {@value #CACHE} lấy từ bean chung {@link LocalCaches}.
  *
  * <pre>
  *  get(id) ─► Caffeine (trong JVM, 5 giây, gộp tải cùng key) ─miss─► MongoDB
@@ -29,40 +26,35 @@ import java.util.Optional;
  *
  * <h2>Thứ duy nhất còn đổi: trạng thái</h2>
  * Mở và đóng khảo sát đổi {@code status}. Instance xử lý request quản trị bỏ bản cache của mình ngay
- * ({@link #evict}); instance khác thấy sau tối đa {@code ttl} (5 giây). Vì nội dung không đổi sau khi mở, một bản cache
+ * ({@link #evict}); instance khác thấy sau tối đa TTL của cache (5 giây). Vì nội dung không đổi sau khi mở, một bản cache
  * mang trạng thái OPEN luôn có nội dung đúng; chỉ có thể nhận thêm câu trả lời tối đa 5 giây sau khi đóng. Với khảo sát
  * thì chấp nhận được. Cần đóng đúng từng mili giây thì lưu hạn chót {@code closesAt} trong khảo sát (bất biến) để mỗi
  * instance tự so với đồng hồ.
  *
  * <h2>Chống sự cố cache</h2>
  * <ul>
- *   <li><b>Stampede</b> (key hết hạn, hàng nghìn request cùng đọc DB): {@code AsyncCache.get(key, loader)} GỘP các lần
- *       tải cùng key trong một JVM: request đầu tải, các request sau chờ chung một future.</li>
- *   <li><b>Penetration</b> (id không tồn tại, lần nào cũng xuống DB): cache cả kết quả "không có".</li>
+ *   <li><b>Stampede</b> (key hết hạn, hàng nghìn request cùng đọc DB) và <b>penetration</b> (id không tồn tại, lần nào
+ *       cũng xuống DB): {@link LocalCache#get} gộp các lần tải cùng key và cache cả kết quả "không có".</li>
  *   <li><b>Nạp sẵn</b> khi mở khảo sát ({@link #warmUp}), để những người vào đầu tiên không phải chờ DB.</li>
  * </ul>
  */
 @Component
 public class SurveyCache {
 
-    private final ReactiveMongoTemplate mongo;
-    /** Giá trị là Optional để cache được cả "không tồn tại" (Caffeine không lưu null). */
-    private final AsyncCache<String, Optional<Survey>> local;
+    /** Tên cache trong {@code sally.cache.specs}. */
+    public static final String CACHE = "surveys";
 
-    public SurveyCache(ReactiveMongoTemplate mongo, SallyProperties props) {
+    private final ReactiveMongoTemplate mongo;
+    private final LocalCache<String, Survey> local;
+
+    public SurveyCache(ReactiveMongoTemplate mongo, LocalCaches caches) {
         this.mongo = mongo;
-        this.local = Caffeine.newBuilder()
-                .expireAfterWrite(props.cache().ttl())
-                .maximumSize(props.cache().maxSize())
-                .buildAsync();
+        this.local = caches.get(CACHE);
     }
 
     /** Rỗng nếu khảo sát không tồn tại. */
     public Mono<Survey> get(String id) {
-        // suppressCancel = true: future này được CHIA SẺ giữa nhiều request đang chờ cùng key. Một client ngắt kết nối
-        // không được hủy future, nếu không các request khác đang chờ chung sẽ lỗi theo.
-        return Mono.fromFuture(() -> local.get(id, (key, executor) -> loadFromMongo(key).toFuture()), true)
-                .mapNotNull(found -> found.orElse(null));
+        return local.get(id, this::loadFromMongo);
     }
 
     /** Nạp trước vào cache, ví dụ ngay khi mở khảo sát, để những người vào đầu tiên không phải chờ đọc DB. */
@@ -72,15 +64,13 @@ public class SurveyCache {
 
     /**
      * Bỏ bản cache của instance NÀY, gọi sau khi đổi trạng thái trên MongoDB. Instance khác tự làm mới sau tối đa
-     * {@code ttl}: chấp nhận được vì chỉ trạng thái đổi, nội dung thì không.
+     * TTL: chấp nhận được vì chỉ trạng thái đổi, nội dung thì không.
      */
     public void evict(String id) {
-        local.synchronous().invalidate(id);
+        local.evict(id);
     }
 
-    private Mono<Optional<Survey>> loadFromMongo(String id) {
-        return mongo.findById(id, Survey.class)
-                .map(Optional::of)
-                .defaultIfEmpty(Optional.empty());
+    private Mono<Survey> loadFromMongo(String id) {
+        return mongo.findById(id, Survey.class);
     }
 }
