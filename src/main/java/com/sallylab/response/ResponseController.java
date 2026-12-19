@@ -1,6 +1,7 @@
 package com.sallylab.response;
 
 import com.sallylab.survey.SurveyRequest;
+import com.sallylab.web.UserIds;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -28,7 +29,6 @@ import java.util.regex.Pattern;
 @RestController
 public class ResponseController {
 
-    private static final Pattern USER_ID = Pattern.compile("[A-Za-z0-9_.@-]{1,64}");
     private static final Pattern QUESTION_ID = Pattern.compile(SurveyRequest.ID_PATTERN);
 
     private final ResponseService responses;
@@ -64,11 +64,7 @@ public class ResponseController {
         return Mono.defer(() -> responses.submit(surveyId, checkUser(userId)));
     }
 
-    /** userId nằm trong _id của document ("surveyId:userId") nên chỉ cho phép ký tự an toàn, không có ':'. */
     private static String checkUser(String userId) {
-        if (!USER_ID.matcher(userId).matches()) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "X-User-Id không hợp lệ");
-        }
-        return userId;
+        return UserIds.check(userId);
     }
 }

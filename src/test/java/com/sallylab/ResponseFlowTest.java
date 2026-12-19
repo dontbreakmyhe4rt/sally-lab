@@ -13,7 +13,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 import static org.springframework.data.mongodb.core.query.Criteria.where;
 
-/** Luồng GHI NHIỀU: bắt đầu làm, lưu từng câu ngay khi chọn, nộp bài. */
+/**
+ * Luồng GHI NHIỀU: bắt đầu làm, lưu từng câu ngay khi chọn, nộp bài.
+ *
+ * <p>Chạy ở chế độ mặc định (autosave {@code buffered}: Redis + stream + bulkWrite). {@link DirectResponseFlowTest}
+ * chạy lại đúng các test này ở chế độ {@code direct}: hai chế độ phải cho cùng một hành vi nhìn từ phía người dùng.
+ */
 class ResponseFlowTest extends IntegrationTestBase {
 
     @Autowired ResponseService responses;

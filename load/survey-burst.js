@@ -6,8 +6,25 @@
 //
 // Đọc kết quả: http_req_duration p(95), p(99) theo từng tag "name"; http_req_failed phải gần 0.
 // Thử bỏ cache (đặt local-ttl và redis-ttl rất nhỏ) để thấy p99 của GET /surveys/{id} và tải MongoDB tăng thế nào.
+// So sánh gom ghi: chạy với sally.autosave.mode=direct rồi =buffered, xem p99 của save-answer và số thao tác ghi của
+// MongoDB (mongostat, cột insert/update) ở hai lần chạy.
+// Khảo sát có quà (rewardQuota): mọi người bấm nhận quà ngay sau khi nộp; xem p99 của claim-reward khi đã hết suất.
+// 429 (rate limit) và 503 (quá tải) là hệ thống TỰ BẢO VỆ, được đếm riêng, không tính là lỗi.
 import http from 'k6/http';
 import { check, sleep } from 'k6';
+import { Counter } from 'k6/metrics';
+
+const rateLimited = new Counter('rate_limited_429');
+const shed = new Counter('shed_503');
+
+// 429 và 503 là phản hồi CHỦ ĐỘNG của hệ thống, không phải lỗi.
+http.setResponseCallback(http.expectedStatuses({ min: 200, max: 399 }, 429, 503));
+
+function track(res) {
+  if (res.status === 429) rateLimited.add(1);
+  if (res.status === 503) shed.add(1);
+  return res;
+}
 
 const BASE = __ENV.BASE || 'http://localhost:8080';
 const SURVEY = __ENV.SURVEY;
@@ -31,6 +48,7 @@ export const options = {
     'http_req_failed': ['rate<0.01'],
     'http_req_duration{name:get-survey}': ['p(99)<200'],
     'http_req_duration{name:save-answer}': ['p(99)<300'],
+    'http_req_duration{name:claim-reward}': ['p(99)<200'],
   },
 };
 
@@ -38,7 +56,7 @@ export default function () {
   const user = `load-${__VU}-${__ITER}`;
   const headers = { 'X-User-Id': user, 'Content-Type': 'application/json' };
 
-  const survey = http.get(`${BASE}/surveys/${SURVEY}`, { headers, tags: { name: 'get-survey' } });
+  const survey = track(http.get(`${BASE}/surveys/${SURVEY}`, { headers, tags: { name: 'get-survey' } }));
   check(survey, { 'mở form OK': (r) => r.status === 200 });
   if (survey.status !== 200) return;
 
@@ -52,11 +70,17 @@ export default function () {
     else if (q.type === 'RATING') value = 1 + Math.floor(Math.random() * 5);
     else value = 'Góp ý của ' + user;
 
-    const res = http.put(`${BASE}/surveys/${SURVEY}/responses/answers/${q.id}`,
-      JSON.stringify({ value, seq: 1 }), { headers, tags: { name: 'save-answer' } });
-    check(res, { 'lưu câu OK': (r) => r.status === 200 });
+    const res = track(http.put(`${BASE}/surveys/${SURVEY}/responses/answers/${q.id}`,
+      JSON.stringify({ value, seq: 1 }), { headers, tags: { name: 'save-answer' } }));
+    check(res, { 'lưu câu OK hoặc bị giới hạn': (r) => r.status === 200 || r.status === 429 });
     sleep(Math.random() * 2);   // thời gian người dùng đọc câu tiếp theo
   }
 
-  http.post(`${BASE}/surveys/${SURVEY}/responses/submit`, null, { headers, tags: { name: 'submit' } });
+  const submitted = track(http.post(`${BASE}/surveys/${SURVEY}/responses/submit`, null, { headers, tags: { name: 'submit' } }));
+
+  // Khảo sát có quà: bấm nhận ngay sau khi nộp. Không có quà thì API trả 404, bỏ qua.
+  if (submitted.status === 200) {
+    track(http.post(`${BASE}/surveys/${SURVEY}/reward`, null, { headers, tags: { name: 'claim-reward' },
+      responseCallback: http.expectedStatuses(200, 404, 429, 503) }));
+  }
 }

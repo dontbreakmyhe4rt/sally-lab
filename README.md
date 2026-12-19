@@ -8,7 +8,7 @@ Lab ôn phỏng vấn "hệ thống tải cao", dựng lại phần lõi của m
 
 **Stack:** Java 17 · Spring Boot 3.5 · **Spring WebFlux** · **MongoDB** (driver reactive) · **Redis** (Lettuce reactive) · Caffeine
 
-## Ba bài toán, ba cách giải
+## Các bài toán và cách giải
 
 ```
                  ┌────────────── ĐỌC NHIỀU, CÙNG MỘT KEY ──────────────┐
@@ -17,11 +17,19 @@ GET /surveys/{id} ─► Caffeine (JVM, 5s) ─miss─► Redis (10 phút ± 10%
                      (chống stampede)                (chống penetration)
 
                  ┌────────────── GHI NHIỀU, PHÂN TÁN ──────────────────┐
-PUT .../answers/{qid} ─► MongoDB: $set answers.{qid} trên document CỦA NGƯỜI ĐÓ
-                         điều kiện: status = IN_PROGRESS và seq mới > seq cũ (request đến muộn không đè)
+PUT .../answers/{qid} ─► Redis (1 script Lua): kiểm tra seq, ghi bản nháp, XADD vào stream ─► trả lời ngay
+                         consumer group ─► gom 500 câu ─► MongoDB bulkWrite (không theo thứ tự)
+                         điều kiện mỗi lệnh: status = IN_PROGRESS và seq mới > seq cũ (ghi lại bao nhiêu lần cũng đúng)
 
                  ┌────────────── GHI NHIỀU, DỒN VÀO MỘT CHỖ (hot key) ─┐
 mọi request ─► Redis HINCRBY stats:{id} / PFADD uv:{id} ─► StatsFlusher 5s/lần ─► MongoDB ($max, idempotent)
+
+                 ┌────────────── NHIỀU NGƯỜI TRANH MỘT SUẤT (flash sale) ┐
+POST .../reward ─► cờ "hết suất" trong JVM ─► Redis Lua (còn suất? trừ, ghi tên) ─► MongoDB (khóa duy nhất)
+
+                 ┌────────────── BẢO VỆ KHI QUÁ TẢI ───────────────────┐
+mọi request ─► LoadSheddingFilter (quá N request đang xử lý → 503; quá 3s → 503)
+            ─► RateLimitFilter (token bucket mỗi người trên Redis → 429)
 ```
 
 | Bài toán | Vì sao khó | Cách giải trong lab | File |
@@ -34,6 +42,12 @@ mọi request ─► Redis HINCRBY stats:{id} / PFADD uv:{id} ─► StatsFlushe
 | Mọi người cùng tăng một bộ đếm | Hot key trên một document MongoDB | Đếm trên Redis, chép tổng sang MongoDB định kỳ | `stats/StatsCounter`, `StatsFlusher` |
 | Đếm người xem duy nhất | Lưu từng userId rất tốn bộ nhớ | HyperLogLog: ~12KB mỗi khảo sát, sai số ~0,81% | `StatsCounter#viewed` |
 | Redis mất dữ liệu, bộ đếm lệch | Số liệu sai | Đọc lấy số lớn hơn giữa Redis và MongoDB; tính lại started/submitted từ dữ liệu gốc | `StatsService` |
+| **#1** MongoDB không chịu nổi số lần ghi câu trả lời | 5.000 lần ghi/giây là 5.000 lượt qua mạng và 5.000 lần ghi nhật ký | Gom ghi: Redis Stream + consumer group, `bulkWrite` không theo thứ tự 500 câu/lô; bản nháp trên Redis để người dùng đọc lại thấy ngay | `response/AnswerDraft`, `AnswerStreamConsumer`, `AnswerWrites` |
+| **#1** Consumer chết, bản ghi lỗi | Mất câu trả lời | Ghi xong mới XACK; bản ghi treo quá 30 giây được consumer khác nhận lại; giao quá 10 lần vẫn lỗi thì chuyển sang dead-letter | `AnswerStreamConsumer#reclaim` |
+| **#1** Nộp bài khi câu trả lời còn trong hàng đợi | Thiếu câu, hoặc câu đến sau sửa bài đã nộp | Khóa bản nháp → đẩy hết câu xuống MongoDB → đổi trạng thái | `ResponseService#submitBuffered` |
+| **#2** Hàng nghìn người tranh N suất quà | Hot key, phát quá số suất | Lua trên Redis kiểm tra và trừ nguyên khối; hết suất thì JVM trả lời luôn; MongoDB khóa duy nhất là chốt cuối | `reward/RewardService` |
+| **#3** Tải vượt sức chịu | Hàng đợi dài ra, sập dây chuyền | Giới hạn số request đang xử lý, cắt request quá lâu, trả 503 sớm; pool MongoDB nhỏ, chờ kết nối tối đa 200ms | `web/LoadSheddingFilter`, `application.yml` |
+| **#3** Một người (bot) gửi hàng nghìn request | Chiếm sức ghi của mọi người | Token bucket trên Redis cho mỗi người, 429 + `Retry-After`; Redis lỗi thì cho qua | `web/RateLimitFilter` |
 
 ## Chạy
 
@@ -67,6 +81,8 @@ k6 run -e BASE=http://localhost:8080 -e SURVEY=<surveyId> load/survey-burst.js
 | POST | `/surveys/{id}/responses` | Bắt đầu làm / mở lại bài dở (header `X-User-Id`) |
 | PUT | `/surveys/{id}/responses/answers/{qid}` | Lưu một câu: `{"value": ..., "seq": n}` |
 | POST | `/surveys/{id}/responses/submit` | Nộp bài (idempotent) |
+| POST | `/surveys/{id}/reward` | Nhận quà sau khi nộp: `WON`, `ALREADY_WON`, `SOLD_OUT` |
+| GET | `/surveys/{id}/reward` | Số suất còn lại, mình đã nhận chưa |
 | GET | `/surveys/{id}/responses` | Xem bài của mình |
 | GET | `/surveys/{id}/stats` | Số liệu |
 
@@ -85,11 +101,21 @@ k6 run -e BASE=http://localhost:8080 -e SURVEY=<surveyId> load/survey-burst.js
 | `StatsTest.views_andUniqueViewers_areCountedInRedis_andFlushedToMongo` | Đếm trên Redis, chép sang MongoDB |
 | `StatsTest.whenRedisLosesTheCounters_theMongoSnapshotStillAnswers` | Redis mất dữ liệu vẫn còn số liệu |
 | `StatsTest.rebuild_recomputesStartedAndSubmitted_fromTheResponses` | Bộ đếm là dữ liệu dẫn xuất, tính lại được |
+| `DirectResponseFlowTest` (chạy lại mọi test của `ResponseFlowTest`) | Hai chế độ autosave cho cùng hành vi |
+| `BufferedAutosaveTest.answers_reachMongo_inTheBackground_andTheStreamIsDrained` | #1 Câu trả lời tới MongoDB qua stream |
+| `BufferedAutosaveTest.recordAbandonedByADeadConsumer_isReclaimed_andWritten` | #1 Consumer chết: bản ghi được nhận lại |
+| `BufferedAutosaveTest.malformedRecord_goesToTheDeadLetterStream_withoutBlockingOthers` | #1 Bản ghi hỏng không chặn hàng đợi |
+| `BufferedAutosaveTest.whenTheDraftIsLost_itIsRebuiltFromMongo_andOldRequestsAreStillRejected` | #1 Mất bản nháp: dựng lại từ MongoDB |
+| `RewardTest.manyConcurrentClaims_neverGiveOutMoreThanTheQuota` | #2 20 người tranh 5 suất: đúng 5 người trúng |
+| `RewardTest.sameUserClickingManyTimes_getsOnlyOneSlot` | #2 Bấm 10 lần chỉ tốn 1 suất |
+| `RewardTest.claimingBeforeSubmitting_isRejected` | #2 Chưa nộp bài thì không nhận được |
+| `RewardTest.whenRedisLosesTheQuota_itIsRebuiltFromTheWinnersInMongo` | #2 Redis mất dữ liệu: không phát thừa |
+| `RateLimitTest.tooManyWritesFromOneUser_get429WithRetryAfter_andOtherUsersAreUnaffected` | #3 Spam bị chặn, người khác không ảnh hưởng |
+| `LoadSheddingFilterTest` (3 test, không cần Docker) | #3 Quá ngưỡng trả 503 ngay; request quá lâu bị cắt; health check luôn qua |
 
 ## Ngoài phạm vi (để nói khi được hỏi sâu)
 
 - **Xuất Excel bất đồng bộ** (phần thứ hai của câu chuyện SALLY): xem `docs/interview-notes.md`, câu 8.
-- **Gom ghi (write-behind) cho câu trả lời:** ghi Redis trước, đẩy MongoDB theo lô. Nhanh hơn nhưng có thể mất dữ liệu: câu 4.
 - **Rate limiting, xác thực:** lab nhận diện người dùng bằng header `X-User-Id`.
 - **Sharding MongoDB:** câu 6.
 
@@ -102,3 +128,6 @@ k6 run -e BASE=http://localhost:8080 -e SURVEY=<surveyId> load/survey-burst.js
    Nếu thấy `DuplicateKeyException`, bắt lỗi đó trong `ResponseService#start` và đọc lại document.
 4. **Đường dẫn map trong query** (`answers.q1.seq`): Spring Data ánh xạ được khóa của Map. Nếu báo lỗi đường dẫn, đổi kiểu
    `answers` sang `org.bson.Document`.
+5. **API stream của Spring Data Redis** (`AnswerStreamConsumer`): dùng `pending(key, group, range, count)` và
+   `claim(key, group, consumer, minIdle, ids...)`. Nếu phiên bản không có, thay bằng lệnh `XAUTOCLAIM` trong script Lua.
+6. **`ReactiveMongoTemplate#bulkOps`** cần Spring Data MongoDB 4.1+ (Boot 3.5 có 4.5).

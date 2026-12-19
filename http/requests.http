@@ -49,3 +49,21 @@ X-User-Id: alice
 
 ### 9. Số liệu
 GET http://localhost:8080/surveys/{{surveyId}}/stats
+
+### 10. Khảo sát có quà: tạo với rewardQuota (số suất), rồi mở như bước 2
+POST http://localhost:8080/admin/surveys
+Content-Type: application/json
+
+{"title": "Khảo sát có quà", "rewardQuota": 100, "questions": [
+  {"id": "q1", "type": "SINGLE_CHOICE", "text": "Bạn hài lòng không?", "required": true, "options": ["Có", "Không"]}
+]}
+
+> {% client.global.set("rewardSurveyId", response.body.id); %}
+
+### 11. Nhận quà (phải nộp bài trước). Kết quả: WON, ALREADY_WON hoặc SOLD_OUT
+POST http://localhost:8080/surveys/{{rewardSurveyId}}/reward
+X-User-Id: alice
+
+### 12. Xem số suất còn lại và mình đã nhận chưa
+GET http://localhost:8080/surveys/{{rewardSurveyId}}/reward
+X-User-Id: alice

@@ -1,9 +1,12 @@
 package com.sallylab.response;
 
+import com.sallylab.config.SallyProperties;
 import com.sallylab.stats.StatsCounter;
 import com.sallylab.survey.Question;
 import com.sallylab.survey.Survey;
 import com.sallylab.survey.SurveyCache;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.data.mongodb.core.FindAndModifyOptions;
 import org.springframework.data.mongodb.core.ReactiveMongoTemplate;
 import org.springframework.data.mongodb.core.query.Criteria;
@@ -29,18 +32,36 @@ import static org.springframework.data.mongodb.core.query.Criteria.where;
  *
  * <p>Định nghĩa khảo sát luôn lấy từ {@link SurveyCache}: mỗi lần lưu một câu đều cần biết câu hỏi và lựa chọn hợp lệ,
  * nên luồng ghi cũng là luồng đọc. Không có cache thì mỗi lần autosave thành 2 thao tác DB.
+ *
+ * <h2>Hai chế độ lưu câu trả lời ({@code sally.autosave.mode})</h2>
+ * <ul>
+ *   <li><b>direct:</b> mỗi lần lưu là một câu update có điều kiện trên MongoDB.</li>
+ *   <li><b>buffered:</b> kiểm tra seq và ghi bản nháp + stream trên Redis bằng một script Lua, trả lời ngay;
+ *       {@link AnswerStreamConsumer} gom thành bulkWrite. Đọc bài làm thì gộp MongoDB với bản nháp. Nộp bài thì khóa
+ *       bản nháp, ĐẨY HẾT câu trong bản nháp xuống MongoDB, rồi mới đổi trạng thái.</li>
+ * </ul>
+ * Cả hai chế độ chạy chung một bộ test hành vi (ResponseFlowTest và DirectResponseFlowTest).
  */
 @Service
 public class ResponseService {
 
+    private static final Logger log = LoggerFactory.getLogger(ResponseService.class);
+
     private final ReactiveMongoTemplate mongo;
     private final SurveyCache surveys;
     private final StatsCounter counter;
+    private final AnswerWrites writes;
+    private final AnswerDraft draft;
+    private final boolean buffered;
 
-    public ResponseService(ReactiveMongoTemplate mongo, SurveyCache surveys, StatsCounter counter) {
+    public ResponseService(ReactiveMongoTemplate mongo, SurveyCache surveys, StatsCounter counter, AnswerWrites writes,
+                           AnswerDraft draft, SallyProperties props) {
         this.mongo = mongo;
         this.surveys = surveys;
         this.counter = counter;
+        this.writes = writes;
+        this.draft = draft;
+        this.buffered = props.autosave().buffered();
     }
 
     /**
@@ -60,11 +81,18 @@ public class ResponseService {
                     .setOnInsert("updatedAt", now);
             return mongo.upsert(byId(id), update, SurveyResponse.class)
                     .flatMap(result -> result.getUpsertedId() != null ? counter.started(surveyId) : Mono.<Void>empty())
-                    .then(mongo.findById(id, SurveyResponse.class));
+                    .then(mongo.findById(id, SurveyResponse.class))
+                    // buffered: tạo bản nháp nếu chưa có, rồi trả bài làm đã gộp bản nháp (mở lại bài dở).
+                    .flatMap(saved -> buffered ? draft.rehydrate(saved).then(draft.merge(saved)) : Mono.just(saved));
         });
     }
 
+    /** Bài làm hiện tại. buffered: gộp các câu trong bản nháp mà MongoDB chưa kịp có (người dùng thấy câu vừa chọn). */
     public Mono<SurveyResponse> find(String surveyId, String userId) {
+        return findInMongo(surveyId, userId).flatMap(saved -> buffered ? draft.merge(saved) : Mono.just(saved));
+    }
+
+    private Mono<SurveyResponse> findInMongo(String surveyId, String userId) {
         return mongo.findById(SurveyResponse.idOf(surveyId, userId), SurveyResponse.class)
                 .switchIfEmpty(Mono.error(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Chưa bắt đầu làm khảo sát")));
     }
@@ -85,23 +113,65 @@ public class ResponseService {
             Object value = AnswerValidator.normalize(question, request.value());
 
             String id = SurveyResponse.idOf(surveyId, userId);
-            // questionId đã được đối chiếu với định nghĩa khảo sát (chỉ chứa ký tự an toàn) nên ghép vào đường dẫn được.
-            String path = "answers." + questionId;
-            Query newerOnly = new Query(where("_id").is(id)
-                    .and("status").is(ResponseStatus.IN_PROGRESS)
-                    .orOperator(where(path + ".seq").exists(false), where(path + ".seq").lt(request.seq())));
-            Instant now = Instant.now();
-            Update update = new Update()
-                    .set(path + ".value", value)
-                    .set(path + ".seq", request.seq())
-                    .set(path + ".at", now)
-                    .set("updatedAt", now);
-
-            return mongo.updateFirst(newerOnly, update, SurveyResponse.class).flatMap(result ->
-                    result.getMatchedCount() == 1
-                            ? counter.answerSaved(surveyId).thenReturn(new SaveResult(true, request.seq()))
-                            : explainNotSaved(id, questionId));
+            AnswerUpdate update = new AnswerUpdate(id, questionId, value, request.seq(), Instant.now());
+            Mono<SaveResult> saved = buffered ? saveToDraft(update) : saveToMongo(update);
+            return saved.flatMap(result -> result.saved()
+                    ? counter.answerSaved(surveyId).thenReturn(result)
+                    : Mono.just(result));
         });
+    }
+
+    private Mono<SaveResult> saveToMongo(AnswerUpdate update) {
+        return writes.applyOne(update).flatMap(saved -> saved
+                ? Mono.just(new SaveResult(true, update.seq()))
+                : explainNotSaved(update.responseId(), update.questionId()));
+    }
+
+    /**
+     * Một lệnh Redis (script Lua) làm cả: kiểm tra trạng thái, kiểm tra seq, ghi bản nháp, đẩy vào stream.
+     * Không có bản nháp (chưa bắt đầu, bản nháp hết hạn, Redis mất dữ liệu) thì dựng lại từ MongoDB rồi thử lại một lần.
+     *
+     * <p><b>Redis lỗi thì ghi thẳng MongoDB</b> (như chế độ direct): chậm hơn nhưng người dùng vẫn lưu được bài. An toàn
+     * vì điều kiện seq nằm trong câu update của MongoDB: khi Redis trở lại, bản ghi cũ còn trong stream hay bản nháp cũ
+     * có seq nhỏ hơn đều không đè được câu đã ghi thẳng.
+     */
+    private Mono<SaveResult> saveToDraft(AnswerUpdate update) {
+        return trySaveToDraft(update)
+                .onErrorResume(e -> !(e instanceof ResponseStatusException), e -> {
+                    log.warn("Không ghi được bản nháp trên Redis, ghi thẳng MongoDB: {}", e.toString());
+                    return saveToMongo(update);
+                });
+    }
+
+    private Mono<SaveResult> trySaveToDraft(AnswerUpdate update) {
+        return draft.save(update)
+                .flatMap(code -> code == AnswerDraft.NO_DRAFT
+                        ? rehydrateFromMongo(update.responseId()).then(draft.save(update))
+                        : Mono.just(code))
+                .flatMap(code -> {
+                    if (code == AnswerDraft.SAVED) {
+                        return Mono.just(new SaveResult(true, update.seq()));
+                    }
+                    if (code == AnswerDraft.NO_DRAFT) {
+                        return Mono.error(notStarted());
+                    }
+                    if (code == AnswerDraft.LOCKED) {
+                        return Mono.error(new ResponseStatusException(HttpStatus.CONFLICT, "Bài đã nộp, không sửa được"));
+                    }
+                    return Mono.just(new SaveResult(false, code));   // request cũ: code là seq đang lưu
+                });
+    }
+
+    /** Dựng bản nháp từ MongoDB. Chưa có bài làm thì báo 409 (chưa bắt đầu). */
+    private Mono<Void> rehydrateFromMongo(String responseId) {
+        return mongo.findById(responseId, SurveyResponse.class)
+                .switchIfEmpty(Mono.error(ResponseService::notStarted))
+                .flatMap(draft::rehydrate);
+    }
+
+    private static ResponseStatusException notStarted() {
+        return new ResponseStatusException(HttpStatus.CONFLICT,
+                "Chưa bắt đầu làm khảo sát: gọi POST /surveys/{id}/responses trước");
     }
 
     /**
@@ -109,7 +179,44 @@ public class ResponseService {
      * trả về kết quả cũ, KHÔNG đếm thêm: chỉ request làm đổi trạng thái mới đếm.
      */
     public Mono<SurveyResponse> submit(String surveyId, String userId) {
-        return openSurvey(surveyId).flatMap(survey -> find(surveyId, userId).flatMap(current -> {
+        return openSurvey(surveyId).flatMap(survey -> buffered
+                ? submitBuffered(survey, surveyId, userId)
+                : submitInMongo(survey, surveyId, userId));
+    }
+
+    /**
+     * buffered: (1) khóa bản nháp, từ đây mọi lần lưu câu bị từ chối; (2) đẩy HẾT câu trong bản nháp xuống MongoDB,
+     * không chờ consumer; (3) đổi trạng thái trên MongoDB như chế độ direct. Lỗi ở bất kỳ bước nào (thiếu câu bắt buộc,
+     * MongoDB lỗi) thì mở khóa để người dùng sửa tiếp.
+     *
+     * <p>Bản ghi của bài này còn nằm trong stream sẽ được consumer ghi sau, nhưng điều kiện {@code IN_PROGRESS} làm chúng
+     * khớp 0 document: không sửa được bài đã nộp. Chúng cũng đã được bước (2) ghi rồi.
+     */
+    private Mono<SurveyResponse> submitBuffered(Survey survey, String surveyId, String userId) {
+        String id = SurveyResponse.idOf(surveyId, userId);
+        return draft.freeze(id)
+                .flatMap(code -> code == -1
+                        ? mongo.findById(id, SurveyResponse.class)
+                                .flatMap(saved -> draft.rehydrate(saved).then(draft.freeze(id)))
+                                .defaultIfEmpty(-1L)
+                        : Mono.just(code))
+                .flatMap(code -> {
+                    if (code == 2) {
+                        return findInMongo(surveyId, userId);   // đã nộp từ trước: trả lại kết quả cũ
+                    }
+                    if (code == -1) {
+                        return findInMongo(surveyId, userId);   // chưa bắt đầu: 404 như chế độ direct
+                    }
+                    return draft.answers(id)
+                            .flatMap(writes::applyAll)
+                            .then(submitInMongo(survey, surveyId, userId))
+                            .flatMap(submitted -> draft.markSubmitted(id).thenReturn(submitted))
+                            .onErrorResume(e -> draft.unfreeze(id).then(Mono.error(e)));
+                });
+    }
+
+    private Mono<SurveyResponse> submitInMongo(Survey survey, String surveyId, String userId) {
+        return findInMongo(surveyId, userId).flatMap(current -> {
             if (current.status() == ResponseStatus.SUBMITTED) {
                 return Mono.just(current);
             }
@@ -127,8 +234,8 @@ public class ResponseService {
             return mongo.findAndModify(inProgress, update, FindAndModifyOptions.options().returnNew(true), SurveyResponse.class)
                     .flatMap(submitted -> counter.submitted(survey, submitted).thenReturn(submitted))
                     // Thua cuộc đua với một request nộp khác cùng lúc: bài đã được nộp, trả lại trạng thái hiện tại.
-                    .switchIfEmpty(Mono.defer(() -> find(surveyId, userId)));
-        }));
+                    .switchIfEmpty(Mono.defer(() -> findInMongo(surveyId, userId)));
+        });
     }
 
     // ------------------------------------------------------------------ hỗ trợ
@@ -136,8 +243,7 @@ public class ResponseService {
     /** Đường hiếm: câu update khớp 0 document. Đọc lại để biết vì sao. */
     private Mono<SaveResult> explainNotSaved(String id, String questionId) {
         return mongo.findById(id, SurveyResponse.class)
-                .switchIfEmpty(Mono.error(() -> new ResponseStatusException(HttpStatus.CONFLICT,
-                        "Chưa bắt đầu làm khảo sát: gọi POST /surveys/{id}/responses trước")))
+                .switchIfEmpty(Mono.error(ResponseService::notStarted))
                 .flatMap(response -> {
                     if (response.status() == ResponseStatus.SUBMITTED) {
                         return Mono.error(new ResponseStatusException(HttpStatus.CONFLICT, "Bài đã nộp, không sửa được"));

@@ -1,12 +1,15 @@
-# Hướng dẫn đọc sally-lab (khoảng 1,5 giờ)
+# Hướng dẫn đọc sally-lab (khoảng 2,5 giờ)
 
-23 file Java chính, 4 file test. Đọc theo thứ tự dưới đây; mỗi file có chú thích giải thích "vì sao" ngay trong code.
+36 file Java chính, 9 file test. Đọc theo thứ tự dưới đây; mỗi file có chú thích giải thích "vì sao" ngay trong code.
 
-## 1. Ba ý cần nhớ
+## 1. Năm ý cần nhớ
 
 1. **Đọc dồn vào một chỗ** (mọi người mở cùng một form) → cache 2 tầng, gộp tải cùng key.
-2. **Ghi phân tán** (mỗi người lưu câu trả lời của mình) → ghi thẳng MongoDB, mỗi lần một trường, có điều kiện.
+2. **Ghi nhiều** (mỗi lần chọn đáp án là một lần lưu) → Redis Stream, gom thành `bulkWrite`; mỗi lệnh có điều kiện `seq`
+   nên ghi lại hay sai thứ tự đều không sai dữ liệu. (#1)
 3. **Ghi dồn vào một chỗ** (mọi người cùng tăng một bộ đếm) → Redis, chép định kỳ sang MongoDB.
+4. **Nhiều người tranh một con số** (N suất quà) → Lua trên Redis, cờ hết suất trong JVM, MongoDB chốt cuối. (#2)
+5. **Quá tải** → từ chối sớm: 503 khi quá nhiều request đang xử lý, 429 khi một người gửi quá nhanh. (#3)
 
 ## 2. Dữ liệu
 
@@ -17,6 +20,7 @@
 | `surveys` | một khảo sát, câu hỏi nhúng bên trong | Đọc qua cache, sửa rất ít |
 | `responses` | một bài làm, `_id = surveyId:userId` | `answers.{qid} = {value, seq, at}`; index `{surveyId, status}` |
 | `survey_stats` | ảnh chụp bộ đếm của một khảo sát | Do StatsFlusher ghi bằng `$max` |
+| `reward_winners` | một người đã nhận quà, `_id = surveyId:userId` | Nguồn sự thật cho số suất đã phát |
 
 **Redis**
 
@@ -27,8 +31,13 @@
 | `uv:{id}` | HyperLogLog | Người xem duy nhất |
 | `stats:dirty` | Set | Khảo sát có số liệu mới, chờ chép |
 | kênh `survey-invalidated` | Pub/Sub | Báo mọi instance xóa cache tầng 1 |
+| `draft:{surveyId:userId}` | Hash | Bản nháp bài làm: `_status`, `s:{qid}` seq, `v:{qid}` giá trị, `t:{qid}` thời điểm |
+| `answers:stream` | Stream + group `answer-writers` | Câu trả lời chờ ghi MongoDB |
+| `answers:dead` | Stream | Bản ghi hỏng hoặc lỗi quá 10 lần |
+| `reward:{id}:left` / `reward:{id}:winners` | String / Set | Số suất còn lại / người đã nhận |
+| `rl:{userId}` | Hash | Xô token của rate limit |
 
-## 3. Bốn luồng
+## 3. Bảy luồng
 
 ### L1. Mở form (đọc nhiều)
 
@@ -44,15 +53,22 @@ Test: `SurveyCacheTest`.
 
 Test: `updatingSurvey_invalidatesBothCacheLayers_immediately`.
 
-### L3. Làm bài (ghi nhiều, phân tán)
+### L3. Làm bài (ghi nhiều): chế độ `buffered` (mặc định)
 
-1. `start`: upsert `$setOnInsert`, chỉ lần tạo mới mới đếm `started`.
-2. `saveAnswer`: kiểm tra giá trị theo câu hỏi (lấy từ cache) → `updateFirst` có điều kiện `IN_PROGRESS` và `seq` lớn hơn.
-   Khớp 0 → đọc lại để báo: chưa bắt đầu (409), đã nộp (409), hay request cũ (`saved: false`).
-3. `submit`: kiểm tra câu bắt buộc → `findAndModify` `IN_PROGRESS → SUBMITTED` → đếm `submitted` và phân bố đáp án.
-   Đã nộp rồi thì trả kết quả cũ, không đếm thêm.
+1. `start`: upsert `$setOnInsert` (chỉ lần tạo mới mới đếm `started`), rồi dựng bản nháp trên Redis.
+2. `saveAnswer`: kiểm tra giá trị theo câu hỏi (lấy từ cache) → script Lua `AnswerDraft#save`: bài còn `IN_PROGRESS`?
+   seq mới hơn? ghi bản nháp + `XADD` → trả lời ngay.
+   - Không có bản nháp → dựng lại từ MongoDB rồi thử lại.
+   - Redis lỗi → ghi thẳng MongoDB.
+3. `AnswerStreamConsumer`: đọc tối đa 500 bản ghi → gộp theo câu → `bulkWrite` không theo thứ tự → `XACK` + `XDEL`.
+   `reclaim` mỗi 10 giây nhận lại bản ghi treo quá 30 giây; quá 10 lần thì chuyển sang `answers:dead`.
+4. `find`: MongoDB gộp với bản nháp.
+5. `submit`: khóa bản nháp → đẩy hết câu trong bản nháp xuống MongoDB → kiểm tra câu bắt buộc → `findAndModify`
+   `IN_PROGRESS → SUBMITTED` → đánh dấu bản nháp đã nộp. Lỗi thì mở khóa.
 
-Test: `ResponseFlowTest`.
+Chế độ `direct`: bước 2 là một `updateFirst` có điều kiện trên MongoDB, không có bước 3, 4; bước 5 bỏ phần bản nháp.
+
+Test: `ResponseFlowTest` (buffered), `DirectResponseFlowTest` (direct, cùng các test), `BufferedAutosaveTest`.
 
 ### L4. Bộ đếm (ghi nhiều, dồn vào một chỗ)
 
@@ -60,6 +76,28 @@ Test: `ResponseFlowTest`.
 bằng `$max`. `StatsService#get` trả số lớn hơn giữa hai nơi. `rebuild` đếm lại từ `responses`.
 
 Test: `StatsTest`.
+
+### L5. Nhận quà (nhiều người tranh N suất)
+
+`RewardService#claim`: cờ hết suất trong JVM? → đã nộp bài? (đọc MongoDB theo `_id`) → script Lua `CLAIM`
+(đã nhận? còn suất? trừ, ghi tên) → `WON` thì ghi `reward_winners`; ghi lỗi thì `RELEASE` trả suất. Chưa khởi tạo
+(Redis mất dữ liệu) → `initialize`: còn lại = số suất − số người trúng trên MongoDB. Mở khảo sát thì khởi tạo sẵn.
+
+Test: `RewardTest`.
+
+### L6. Load shedding
+
+`LoadSheddingFilter` (chạy đầu tiên): đếm request đang xử lý; vượt `max-in-flight` → 503 ngay; quá `request-timeout` → 503.
+`/actuator` luôn qua.
+
+Test: `LoadSheddingFilterTest` (không cần Docker).
+
+### L7. Rate limit
+
+`RateLimitFilter`: chỉ POST/PUT dưới `/surveys/` có `X-User-Id`. Script Lua token bucket, giờ lấy từ Redis. Hết token → 429
++ `Retry-After`. Redis lỗi hoặc chậm quá 50ms → cho qua.
+
+Test: `RateLimitTest`.
 
 ## 4. Thứ tự đọc file
 
@@ -70,19 +108,29 @@ Test: `StatsTest`.
 | 3 | `survey/SurveyCache` | Toàn bộ javadoc đầu class; `get`, `invalidate` |
 | 4 | `survey/SurveyAdminService` | Sửa DB trước, xóa cache sau |
 | 5 | `response/SurveyResponse` | Vì sao `_id = surveyId:userId`; ghi phân tán |
-| 6 | `response/ResponseService` | 3 câu update có điều kiện |
-| 7 | `response/AnswerValidator` | Không tin dữ liệu client |
-| 8 | `stats/StatsCounter` | Vì sao Redis; "đếm là việc phụ" |
-| 9 | `stats/StatsFlusher` | Vì sao `$max` thay vì `$inc` |
-| 10 | `stats/StatsService` | Đọc từ hai nơi; tính lại |
-| 11 | 3 file test | Đối chiếu mỗi test với L1–L4 |
-| 12 | `load/survey-burst.js` | Kịch bản bắn tải |
+| 6 | `response/AnswerWrites` | Điều kiện seq làm ghi giao hoán, idempotent; `bulkWrite` không theo thứ tự |
+| 7 | `response/AnswerDraft` | Vì sao cần bản nháp; 4 script Lua |
+| 8 | `response/AnswerStreamConsumer` | Consumer group, XACK sau khi ghi, reclaim, dead-letter, vì sao không BLOCK |
+| 9 | `response/ResponseService` | Hai chế độ; `submitBuffered`; Redis lỗi thì ghi thẳng |
+| 10 | `response/AnswerValidator` | Không tin dữ liệu client |
+| 11 | `stats/StatsCounter` | Vì sao Redis; "đếm là việc phụ" |
+| 12 | `stats/StatsFlusher` | Vì sao `$max` thay vì `$inc` |
+| 13 | `stats/StatsService` | Đọc từ hai nơi; tính lại |
+| 14 | `reward/RewardService` | Javadoc đầu class; 3 script Lua; ghi kép Redis → MongoDB |
+| 15 | `web/LoadSheddingFilter`, `web/RateLimitFilter` | Little's Law; token bucket; fail-open |
+| 16 | 9 file test | Đối chiếu mỗi test với L1–L7 |
+| 17 | `load/survey-burst.js` | Kịch bản bắn tải; 429 và 503 không tính là lỗi |
 
 ## 5. Phá thử: sửa một chỗ, đoán test nào đỏ
 
 | Sửa | Test đỏ |
 |---|---|
-| `ResponseService#saveAnswer`: bỏ điều kiện `orOperator(... seq ...)` | `autosave_outOfOrderRequests_keepTheLatestAnswer` |
+| `AnswerWrites#newerOnly`: bỏ điều kiện `orOperator(... seq ...)` | `DirectResponseFlowTest.autosave_outOfOrderRequests_...` (buffered vẫn xanh vì Lua đã chặn trước. Nhưng vẫn sai: consumer nhận lại một bản ghi cũ sau khi câu mới đã ghi thì đè mất câu mới) |
+| Script `SAVE` trong `AnswerDraft`: bỏ dòng `if current >= ...` | `ResponseFlowTest.autosave_outOfOrderRequests_...` |
+| `AnswerStreamConsumer#process`: XACK trước khi `applyAll` | Không test nào đỏ. Vì sao vẫn sai? (consumer chết sau XACK là mất câu) |
+| `ResponseService#submitBuffered`: bỏ bước đẩy bản nháp | `submit_twice_...` có thể đỏ (thiếu câu bắt buộc nếu consumer chưa kịp ghi) |
+| Script `CLAIM` trong `RewardService`: tách thành GET rồi DECR bằng hai lệnh riêng | `manyConcurrentClaims_...` (có lúc phát quá 5 suất) |
+| `RewardService#initialize`: đặt còn lại = số suất (không trừ người đã trúng) | `whenRedisLosesTheQuota_...` |
 | `ResponseService#start`: luôn gọi `counter.started` (bỏ kiểm tra `getUpsertedId`) | `manyConcurrentStarts_...` (đếm 20 thay vì 1) |
 | `ResponseService#submit`: bỏ nhánh `status == SUBMITTED` và bỏ điều kiện `IN_PROGRESS` | `submit_twice_...` (đếm 2) |
 | `SurveyCache#writeToRedis`: không cache `__NOT_FOUND__` | `unknownSurvey_isCachedAsNotFound_...` |

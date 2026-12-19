@@ -4,3 +4,11 @@ sally:
     second-delete-delay: 200ms
   stats:
     flush-interval-ms: 200
+  autosave:
+    idle-delay: 20ms
+    reclaim-interval-ms: 200
+    reclaim-min-idle: 500ms
+  protection:
+    rate-limit:
+      capacity: 15
+      refill-per-second: 5

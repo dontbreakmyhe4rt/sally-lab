@@ -6,7 +6,12 @@ spring:
       enabled: true
   data:
     mongodb:
-      uri: ${MONGODB_URI:mongodb://localhost:27017/sally_lab}
+      # Kích thước pool theo Little's Law: số kết nối cần ≈ số thao tác/giây × thời gian mỗi thao tác.
+      # Ví dụ 5.000 thao tác/s × 4ms ≈ 20 kết nối; để 50 cho dư. Pool quá to: 20 instance × 500 = 10.000 kết nối
+      # làm quá tải mongod. waitQueueTimeoutMS ngắn: hết kết nối thì lỗi nhanh, không xếp hàng tới khi client bỏ đi.
+      # MongoDB 5.0+ mặc định ghi w:majority (ghi xong trên đa số node mới báo thành công): câu trả lời không mất khi
+      # node chính chết. Giữ nguyên mặc định đó.
+      uri: ${MONGODB_URI:mongodb://localhost:27017/sally_lab?maxPoolSize=50&waitQueueTimeoutMS=200&connectTimeoutMS=2000}
       # Tạo index khai báo bằng @Indexed / @CompoundIndex khi khởi động. Môi trường thật nên tạo index bằng migration.
       auto-index-creation: true
     redis:
@@ -30,6 +35,39 @@ sally:
     # Bộ đếm sống trên Redis; định kỳ chép tổng sang MongoDB để báo cáo và để không mất khi Redis mất dữ liệu.
     flush-interval-ms: 5000
     flush-batch-size: 500
+  autosave:
+    # direct: mỗi lần lưu một câu là một lần ghi MongoDB.
+    # buffered: ghi Redis (bản nháp + stream) rồi trả lời ngay; consumer gom thành bulkWrite sang MongoDB.
+    mode: buffered
+    stream: answers:stream
+    dead-letter-stream: answers:dead
+    group: answer-writers
+    # Mỗi lượt đọc tối đa chừng này bản ghi rồi ghi MongoDB bằng MỘT bulkWrite.
+    batch-size: 500
+    # Stream rỗng thì chờ chừng này rồi đọc lại (không dùng XREADGROUP BLOCK, xem AnswerStreamConsumer).
+    idle-delay: 50ms
+    # Bản ghi đã giao cho một consumer mà quá reclaim-min-idle chưa xác nhận (consumer chết, ghi lỗi) thì
+    # consumer khác nhận lại. Giao quá max-deliveries lần vẫn lỗi thì chuyển sang dead-letter-stream.
+    reclaim-interval-ms: 10000
+    reclaim-min-idle: 30s
+    max-deliveries: 10
+    # Bản nháp trên Redis. Hết hạn cũng không sao: lần lưu sau dựng lại từ MongoDB.
+    draft-ttl: 24h
+  reward:
+    # Hết suất thì nhớ trong JVM chừng này, các request sau trả lời ngay không cần gọi Redis.
+    sold-out-cache-ttl: 10s
+  protection:
+    # Quá chừng này request đang xử lý cùng lúc trên một instance thì trả 503 ngay (load shedding).
+    max-in-flight: 2000
+    # Request quá thời gian này thì cắt, trả 503: client chờ lâu hơn cũng đã bỏ đi.
+    request-timeout: 3s
+    rate-limit:
+      enabled: true
+      # Token bucket cho mỗi người dùng trên các API ghi: chứa tối đa capacity token, nạp refill-per-second token/giây.
+      capacity: 20
+      refill-per-second: 5
+      # Redis chậm quá chừng này thì CHO QUA (fail-open): rate limit là lớp bảo vệ phụ.
+      redis-timeout: 50ms
 
 management:
   endpoints:

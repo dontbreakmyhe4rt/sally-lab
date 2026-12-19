@@ -35,22 +35,55 @@ Tự trả lời to trước, rồi mới đọc gợi ý. Con số trong lab l�
 - Chi tiết kỹ thuật hay bị hỏi: future được chia sẻ nên dùng `Mono.fromFuture(..., suppressCancel = true)`. Một client ngắt
   kết nối không được hủy future mà người khác đang chờ.
 
-## 4. Autosave mỗi câu: sao không gom lại ghi theo lô?
+## 4. Autosave mỗi câu: ghi thẳng hay gom lại ghi theo lô?
 
-Hai cách:
+Lab có cả hai, chọn bằng `sally.autosave.mode`, và một bộ test hành vi chạy cho cả hai chế độ.
 
-| | Ghi thẳng MongoDB (lab chọn) | Ghi Redis trước, đẩy MongoDB theo lô (write-behind) |
+| | `direct`: ghi thẳng MongoDB | `buffered`: Redis Stream rồi `bulkWrite` (mặc định) |
 |---|---|---|
-| Độ bền | Ghi xong là bền | Redis sập trước khi đẩy là mất câu trả lời |
-| Tốc độ | Một update nhỏ, ~1–5ms | Nhanh hơn, DB chịu ít lần ghi hơn |
-| Độ phức tạp | Thấp | Phải xử lý: thứ tự, đẩy lỗi, đọc lại bài dở từ hai nơi |
-| Khi nào hợp | Ghi **phân tán** (mỗi người một document), DB chịu được | DB thực sự không chịu nổi |
+| Mỗi lần lưu | Một update có điều kiện, ~1–5ms | Một script Lua trên Redis, dưới 1ms |
+| Số lần ghi MongoDB | Bằng số lần lưu | 500 câu/lô thành một `bulkWrite`; đổi ý nhiều lần trong lô chỉ còn một lệnh |
+| Độ bền | Ghi xong là bền | Phụ thuộc Redis (AOF `everysec`: mất tối đa ~1 giây khi Redis sập) |
+| Đọc lại bài | Đọc MongoDB | MongoDB gộp với bản nháp trên Redis |
+| Độ phức tạp | Thấp | Consumer group, nhận lại bản ghi, dead-letter, nộp bài phải đẩy hết hàng đợi |
 
-Lý do chọn ghi thẳng: câu trả lời là **dữ liệu gốc**, mất là người dùng phải làm lại. Và ghi phân tán thì không có điểm
-nóng: thêm shard là thêm sức ghi. Ngược lại, **bộ đếm** dồn vào một chỗ, mất vài lượt đếm chấp nhận được, nên mới đưa lên Redis.
+Câu trả lời mẫu:
 
-Giảm số lần ghi từ phía client cũng quan trọng không kém: **debounce** ô tự luận (gõ xong 500ms–1s mới gửi), không gửi mỗi
-phím bấm.
+> "Ban đầu ghi thẳng MongoDB, vì mỗi người ghi document của mình nên không có điểm nóng. Khi số lần lưu lên vài nghìn
+> mỗi giây, nút cổ chai là số lượt ghi: mỗi lần lưu là một lượt qua mạng và một lần ghi nhật ký. Tôi chuyển sang ghi
+> Redis Stream rồi gom 500 câu thành một `bulkWrite`. Hai điều làm cách này an toàn: điều kiện `seq` làm mọi lần ghi
+> idempotent và giao hoán được, nên dùng được bulkWrite không theo thứ tự và ghi lại không sai; và ghi xong mới XACK,
+> nên consumer chết thì bản ghi được giao lại."
+
+Giảm số lần ghi từ phía client cũng quan trọng: **debounce** ô tự luận (gõ xong 500ms–1s mới gửi).
+
+### 4a. Gom ghi thì người dùng tải lại trang có thấy câu vừa chọn không?
+
+Có. Script Lua ghi cùng lúc vào **bản nháp** (`draft:{surveyId:userId}`, một hash) và stream. Đọc bài làm = MongoDB gộp với
+bản nháp, lấy câu có `seq` lớn hơn. Đây là read-your-writes khi ghi bất đồng bộ.
+
+### 4b. Nộp bài khi câu trả lời còn nằm trong hàng đợi?
+
+Ba bước, thứ tự là quan trọng:
+1. **Khóa** bản nháp (`SUBMITTING`): từ đây mọi lần lưu bị từ chối ngay trên Redis.
+2. **Đẩy hết** câu trong bản nháp xuống MongoDB, không chờ consumer.
+3. Đổi trạng thái `IN_PROGRESS → SUBMITTED` trên MongoDB.
+
+Bản ghi của bài này còn trong stream sẽ được consumer ghi sau, nhưng điều kiện `status = IN_PROGRESS` làm chúng khớp 0
+document. Lỗi ở bước nào (thiếu câu bắt buộc, MongoDB lỗi) thì mở khóa.
+
+### 4c. Consumer chết giữa chừng?
+
+- Consumer group: mỗi bản ghi chỉ giao cho một consumer; bản ghi đã giao mà chưa XACK nằm trong danh sách chờ (PEL).
+- Ghi MongoDB xong mới XACK. Chết trước khi XACK thì sau 30 giây consumer khác nhận lại (`XPENDING` + `XCLAIM`) và ghi
+  lại. Ghi lại không sai vì có điều kiện `seq`.
+- Giao quá 10 lần vẫn lỗi (bản ghi hỏng): chuyển sang stream `answers:dead`, XACK, để không chặn cả hàng đợi.
+- Không dùng `XREADGROUP BLOCK`: Lettuce dùng chung một kết nối cho cả ứng dụng, lệnh BLOCK sẽ chặn các lệnh khác.
+
+### 4d. Redis sập thì sao?
+
+Lưu câu trả lời tự chuyển sang ghi thẳng MongoDB. An toàn vì điều kiện `seq` nằm trong câu update của MongoDB: Redis trở
+lại, bản ghi cũ trong stream hay bản nháp cũ có seq nhỏ hơn đều không đè được câu đã ghi thẳng.
 
 ## 5. Request đến sai thứ tự thì sao?
 
@@ -106,7 +139,9 @@ Người dùng chọn A rồi đổi sang B, nhưng request B tới trước. Kh
 | Chức năng | Hành vi |
 |---|---|
 | Đọc form | Tầng 1 vẫn phục vụ; hết tầng 1 thì đọc MongoDB (chậm hơn, nhưng gộp tải nên không dồn) |
-| Lưu câu trả lời | Không ảnh hưởng: ghi thẳng MongoDB |
+| Lưu câu trả lời | Chế độ buffered tự chuyển sang ghi thẳng MongoDB (chậm hơn, vẫn đúng); nộp bài tạm lỗi |
+| Nhận quà | Báo lỗi, người dùng bấm lại sau; không bao giờ phát thừa |
+| Rate limit | Cho qua (fail-open); lớp load shedding vẫn bảo vệ instance |
 | Bộ đếm | Mất các lượt đếm trong lúc sập (timeout 300ms, lỗi chỉ log); đọc số liệu dùng ảnh chụp MongoDB |
 
 Nguyên tắc: **đếm là việc phụ, không được làm hỏng việc chính**.
@@ -117,11 +152,71 @@ Nguyên tắc: **đếm là việc phụ, không được làm hỏng việc ch�
 - Xem p95/p99 theo từng API, tỷ lệ lỗi, số thao tác MongoDB mỗi giây, cache hit ratio, CPU của Redis.
 - So sánh có cache và không có cache (đặt TTL rất nhỏ): p99 của `GET /surveys/{id}` và số lần đọc MongoDB.
 
+## 12. "MongoDB nhanh vậy sao còn cần Redis?"
+
+| MongoDB nhanh vì | MongoDB hết nhanh khi |
+|---|---|
+| Một document đủ dữ liệu, không join | Nhiều người cùng sửa **một** document (bộ đếm, số suất quà): xếp hàng |
+| Ghi vào bộ nhớ, có nhật ký chống mất | Dữ liệu đang dùng vượt RAM: phải đọc đĩa |
+| Index | Thiếu index (quét cả collection), thừa index (mỗi lần ghi cập nhật thêm) |
+| | Mỗi replica set chỉ **một node nhận ghi**: sức ghi có trần, vượt thì phải sharding |
+
+> "MongoDB nhanh khi dùng đúng cách. Tôi đặt Redis phía trước cho đúng những việc MongoDB làm kém: hàng chục nghìn người
+> đọc cùng một document, hàng nghìn người cùng sửa một con số, và gom nhiều lần ghi nhỏ thành ít lần ghi lớn."
+
+## 13. Flash sale: N suất, hàng nghìn người tranh
+
+Lab: "100 người nộp bài và bấm nhận quà sớm nhất".
+
+- **Vì sao không làm trên DB:** `findAndModify({remaining: {$gt: 0}}, {$inc: {remaining: -1}})` đúng, nhưng mọi request
+  sửa CÙNG một document, xếp hàng lần lượt. Đó là hot key.
+- **Redis + Lua:** một script làm trọn "đã nhận chưa → còn suất không → trừ suất → ghi tên", nguyên khối, vài micro giây.
+  Không bao giờ phát quá số suất (không có khoảng hở giữa kiểm tra và trừ).
+- **Cờ hết suất trong JVM:** sau khi hết suất, phần lớn traffic là người bấm muộn. Nhớ "hết" trong JVM 10 giây, trả lời
+  ngay, không gọi Redis. Có TTL vì suất có thể được trả lại.
+- **MongoDB là chốt cuối:** `reward_winners` có `_id = surveyId:userId`, khóa duy nhất chặn trùng kể cả khi Redis sai.
+- **Ghi kép Redis → MongoDB:**
+  - Ghi MongoDB lỗi: trả suất lại trên Redis (script `RELEASE` chỉ trả nếu người đó đang giữ suất, không trả hai lần).
+  - Instance chết giữa hai bước: mất một suất. Chọn **phát thiếu chứ không phát thừa**, đối soát định kỳ để bù.
+  - Redis mất dữ liệu: khởi tạo lại từ MongoDB: còn lại = số suất − số người đã trúng.
+- **Hỏi thêm: sao không dùng `DECR` rồi kiểm tra âm thì `INCR` lại?** Được, nhưng số đếm có lúc âm, và không chặn được một
+  người nhận hai lần. Lua gộp cả hai kiểm tra vào một bước.
+
+## 14. Load shedding: vì sao chủ động trả 503?
+
+- Tải vượt sức chịu thì request xếp hàng, độ trễ tăng, client hết kiên nhẫn và **gửi lại**, tải càng tăng: sập dây chuyền.
+- Giới hạn số request đang xử lý trên mỗi instance; vượt thì 503 + `Retry-After` ngay. Phần còn lại vẫn nhanh.
+- Chọn ngưỡng bằng Little's Law: đang xử lý = thông lượng × thời gian xử lý. 2.000 req/s × 50ms = 100. Ngưỡng gấp vài
+  lần mức đó: vượt nghĩa là đang kẹt.
+- Cắt request quá 3 giây: client đã bỏ đi thì xử lý tiếp chỉ tốn tài nguyên.
+- Cùng ý: pool MongoDB nhỏ (50) và `waitQueueTimeoutMS=200`. Hết kết nối thì lỗi nhanh, không xếp hàng chờ.
+- Health check không bao giờ bị chặn, nếu không bộ cân bằng tải tưởng instance chết và dồn tải sang instance khác.
+
+## 15. Rate limiting
+
+- **Token bucket** mỗi người: tối đa 20 token, nạp 5 token/giây. Cho phép bấm nhanh vài câu liên tiếp, nhưng giữ tốc độ
+  trung bình. Hết token: 429 + `Retry-After`.
+- So với cửa sổ cố định (đếm theo từng giây): cửa sổ cố định cho dồn gấp đôi ở ranh giới hai cửa sổ.
+- Một script Lua (đọc, nạp, trừ, ghi nguyên khối), lấy giờ từ Redis (`TIME`) chứ không từ từng instance (đồng hồ lệch).
+- **Redis lỗi thì cho qua (fail-open)**: rate limit là lớp phụ, chặn hết thì người thật cũng không lưu được bài. API
+  đăng nhập, thanh toán thì chọn fail-closed.
+- Giới hạn theo IP cho API đọc nên đặt ở gateway, trước khi request vào ứng dụng.
+
+## 16. Thứ tự các lớp bảo vệ trên một request
+
+```
+request ─► LoadSheddingFilter (đếm trong JVM, rẻ nhất) ─► RateLimitFilter (1 lệnh Redis) ─► handler
+            503 nếu quá tải                                 429 nếu người này gửi quá nhanh
+```
+
+Nguyên tắc: **lớp rẻ chặn trước**. Không tốn một lệnh Redis cho request mà instance đằng nào cũng sẽ từ chối.
+
 ---
 
 ## Câu chốt 30 giây
 
 > "Tôi không coi tải cao là một bài toán chung. Tôi tách theo hình dạng của tải: đọc dồn vào một chỗ thì cache 2 tầng và
-> gộp tải; ghi phân tán thì để mỗi người ghi document của mình, mỗi lần một trường, có điều kiện; ghi dồn vào một chỗ như
-> bộ đếm thì đưa lên Redis rồi chép định kỳ. Mỗi chỗ tôi đều chọn rõ cái gì được phép mất: câu trả lời thì không, vài lượt
-> đếm thì được."
+> gộp tải; ghi nhiều thì gom thành lô qua Redis Stream, mỗi lệnh có điều kiện seq nên ghi lại không sai; nhiều người
+> tranh một con số như bộ đếm hay số suất quà thì đưa lên Redis, xử lý nguyên khối bằng Lua. Và khi tải vượt sức chịu,
+> hệ thống chủ động từ chối sớm thay vì phục vụ chậm cho tất cả. Mỗi chỗ tôi đều chọn rõ cái gì được phép mất: câu
+> trả lời thì không, vài lượt đếm thì được, suất quà thì thà phát thiếu chứ không phát thừa."

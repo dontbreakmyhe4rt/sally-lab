@@ -1,5 +1,6 @@
 package com.sallylab.survey;
 
+import com.sallylab.reward.RewardService;
 import org.springframework.data.mongodb.core.FindAndModifyOptions;
 import org.springframework.data.mongodb.core.ReactiveMongoTemplate;
 import org.springframework.data.mongodb.core.query.Query;
@@ -26,10 +27,12 @@ public class SurveyAdminService {
 
     private final ReactiveMongoTemplate mongo;
     private final SurveyCache cache;
+    private final RewardService rewards;
 
-    public SurveyAdminService(ReactiveMongoTemplate mongo, SurveyCache cache) {
+    public SurveyAdminService(ReactiveMongoTemplate mongo, SurveyCache cache, RewardService rewards) {
         this.mongo = mongo;
         this.cache = cache;
+        this.rewards = rewards;
     }
 
     public Mono<Survey> create(SurveyRequest request) {
@@ -37,7 +40,8 @@ public class SurveyAdminService {
         return Mono.defer(() -> {
             List<Question> questions = toQuestions(request);
             String id = UUID.randomUUID().toString().replace("-", "").substring(0, 12);
-            Survey survey = new Survey(id, request.title(), SurveyStatus.DRAFT, 1, questions, Instant.now());
+            Survey survey = new Survey(id, request.title(), SurveyStatus.DRAFT, 1, questions, Instant.now(),
+                    request.rewardQuota());
             // Không cần xóa cache: id mới. (Nếu trước đó ai gọi id này, cache "không tồn tại" chỉ sống 30 giây.)
             return mongo.insert(survey);
         });
@@ -47,14 +51,16 @@ public class SurveyAdminService {
         return Mono.defer(() -> modify(id, new Update()
                 .set("title", request.title())
                 .set("questions", toQuestions(request))
+                // Đổi số suất sau khi đã mở không có tác dụng: số suất còn lại trên Redis chỉ khởi tạo một lần (RewardService).
+                .set("rewardQuota", request.rewardQuota())
                 .set("updatedAt", Instant.now())
                 .inc("version", 1)));
     }
 
-    /** Mở khảo sát và nạp sẵn vào cache, để đợt truy cập đầu tiên không dồn xuống DB. */
+    /** Mở khảo sát, nạp sẵn cache và số suất quà, để đợt truy cập đầu tiên không dồn xuống DB. */
     public Mono<Survey> open(String id) {
         return modify(id, statusUpdate(SurveyStatus.OPEN))
-                .flatMap(survey -> cache.warmUp(id).thenReturn(survey));
+                .flatMap(survey -> cache.warmUp(id).then(rewards.prepare(survey)).thenReturn(survey));
     }
 
     public Mono<Survey> close(String id) {
