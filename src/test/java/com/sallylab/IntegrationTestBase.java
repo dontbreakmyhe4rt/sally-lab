@@ -57,18 +57,13 @@ public abstract class IntegrationTestBase {
      * q1 chọn một (A, B, C, bắt buộc), q2 chọn nhiều (x, y, z), q3 tự luận, q4 chấm điểm (bắt buộc).
      */
     protected String createOpenSurvey(String title) {
-        return createOpenSurvey(title, null);
-    }
-
-    /** Như {@link #createOpenSurvey(String)}, có thêm {@code rewardQuota} suất quà (null: không có quà). */
-    protected String createOpenSurvey(String title, Integer rewardQuota) {
         String body = """
-                {"title": "%s", "rewardQuota": %s, "questions": [
+                {"title": "%s", "questions": [
                   {"id": "q1", "type": "SINGLE_CHOICE", "text": "Bạn chọn gì?", "required": true, "options": ["A", "B", "C"]},
                   {"id": "q2", "type": "MULTI_CHOICE", "text": "Chọn nhiều", "required": false, "options": ["x", "y", "z"]},
                   {"id": "q3", "type": "TEXT", "text": "Góp ý", "required": false},
                   {"id": "q4", "type": "RATING", "text": "Chấm điểm", "required": true}
-                ]}""".formatted(title, rewardQuota);
+                ]}""".formatted(title);
         JsonNode created = web.post().uri("/admin/surveys")
                 .contentType(MediaType.APPLICATION_JSON).bodyValue(body)
                 .exchange().expectStatus().isCreated()
@@ -104,19 +99,5 @@ public abstract class IntegrationTestBase {
                 .contentType(MediaType.APPLICATION_JSON)
                 .bodyValue("{\"answers\": " + answersJson + "}")
                 .exchange();
-    }
-
-    /** Bắt đầu, trả lời hai câu bắt buộc, nộp bài. */
-    protected void completeSurvey(String surveyId, String userId) {
-        start(surveyId, userId).expectStatus().isOk();
-        answer(surveyId, userId, "q1", "\"A\"", 1).expectStatus().isOk();
-        answer(surveyId, userId, "q4", "3", 1).expectStatus().isOk();
-        submit(surveyId, userId).expectStatus().isOk();
-    }
-
-    protected JsonNode stats(String surveyId) {
-        return web.get().uri("/surveys/{id}/stats", surveyId).exchange()
-                .expectStatus().isOk()
-                .expectBody(JsonNode.class).returnResult().getResponseBody();
     }
 }

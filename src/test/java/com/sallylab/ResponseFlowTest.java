@@ -7,10 +7,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.mongodb.core.query.Query;
 import reactor.core.publisher.Flux;
 
-import java.time.Duration;
-
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.awaitility.Awaitility.await;
 import static org.springframework.data.mongodb.core.query.Criteria.where;
 
 /**
@@ -140,7 +137,7 @@ class ResponseFlowTest extends IntegrationTestBase {
     }
 
     @Test
-    void submit_twice_isIdempotent_andCountedOnce_andLocksTheAnswers() {
+    void submit_twice_isIdempotent_andLocksTheAnswers() {
         String survey = createOpenSurvey("Nộp hai lần");
         String user = newUser();
         start(survey, user).expectStatus().isOk();
@@ -148,21 +145,20 @@ class ResponseFlowTest extends IntegrationTestBase {
         answer(survey, user, "q4", "4", 1).expectStatus().isOk();
 
         submit(survey, user).expectStatus().isOk().expectBody().jsonPath("$.status").isEqualTo("SUBMITTED");
+        SurveyResponse first = mongo.findById(SurveyResponse.idOf(survey, user), SurveyResponse.class).block();
         submit(survey, user).expectStatus().isOk().expectBody().jsonPath("$.status").isEqualTo("SUBMITTED");
+        SurveyResponse second = mongo.findById(SurveyResponse.idOf(survey, user), SurveyResponse.class).block();
 
-        // Đã nộp thì không sửa được.
+        // Nộp lần 2 trả kết quả cũ, không ghi lại: thời điểm nộp không đổi.
+        assertThat(second.submittedAt()).isEqualTo(first.submittedAt());
+        // Đã nộp thì không sửa được; câu trả lời giữ nguyên bản cuối trước khi nộp.
         answer(survey, user, "q1", "\"A\"", 2).expectStatus().isEqualTo(409);
-        // Chỉ đếm một lần nộp; phân bố lấy từ câu trả lời cuối: q1 = "C" (chỉ số 2), q4 = 4 điểm.
-        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
-            var current = stats(survey);
-            assertThat(current.get("submitted").asLong()).isEqualTo(1);
-            assertThat(current.get("options").get("q1:2").asLong()).isEqualTo(1);
-            assertThat(current.get("options").get("q4:4").asLong()).isEqualTo(1);
-        });
+        assertThat(second.answersOrEmpty().get("q1").value()).isEqualTo("C");
+        assertThat(second.answersOrEmpty().get("q4").value()).isEqualTo(4);
     }
 
     @Test
-    void manyConcurrentStarts_forTheSameUser_createOneDocument_andCountOnce() {
+    void manyConcurrentStarts_forTheSameUser_createOneDocument() {
         String survey = createOpenSurvey("Bấm bắt đầu nhiều lần");
         String user = newUser();
 
@@ -172,6 +168,5 @@ class ResponseFlowTest extends IntegrationTestBase {
         long documents = mongo.count(new Query(where("surveyId").is(survey).and("userId").is(user)),
                 SurveyResponse.class).block();
         assertThat(documents).isEqualTo(1);
-        assertThat(stats(survey).get("started").asLong()).isEqualTo(1);
     }
 }

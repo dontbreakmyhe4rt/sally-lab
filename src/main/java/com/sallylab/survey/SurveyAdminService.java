@@ -1,6 +1,5 @@
 package com.sallylab.survey;
 
-import com.sallylab.reward.RewardService;
 import org.springframework.data.mongodb.core.FindAndModifyOptions;
 import org.springframework.data.mongodb.core.ReactiveMongoTemplate;
 import org.springframework.data.mongodb.core.query.Query;
@@ -30,12 +29,10 @@ public class SurveyAdminService {
 
     private final ReactiveMongoTemplate mongo;
     private final SurveyCache cache;
-    private final RewardService rewards;
 
-    public SurveyAdminService(ReactiveMongoTemplate mongo, SurveyCache cache, RewardService rewards) {
+    public SurveyAdminService(ReactiveMongoTemplate mongo, SurveyCache cache) {
         this.mongo = mongo;
         this.cache = cache;
-        this.rewards = rewards;
     }
 
     public Mono<Survey> create(SurveyRequest request) {
@@ -43,8 +40,7 @@ public class SurveyAdminService {
         return Mono.defer(() -> {
             List<Question> questions = toQuestions(request);
             String id = UUID.randomUUID().toString().replace("-", "").substring(0, 12);
-            Survey survey = new Survey(id, request.title(), SurveyStatus.DRAFT, 1, questions, Instant.now(),
-                    request.rewardQuota());
+            Survey survey = new Survey(id, request.title(), SurveyStatus.DRAFT, 1, questions, Instant.now());
             // Không cần bỏ cache: id mới, ngẫu nhiên.
             return mongo.insert(survey);
         });
@@ -60,7 +56,6 @@ public class SurveyAdminService {
             Update update = new Update()
                     .set("title", request.title())
                     .set("questions", toQuestions(request))
-                    .set("rewardQuota", request.rewardQuota())
                     .set("updatedAt", Instant.now())
                     .inc("version", 1);
             Query draftOnly = new Query(where("_id").is(id).and("status").is(SurveyStatus.DRAFT));
@@ -79,12 +74,12 @@ public class SurveyAdminService {
 
     /**
      * Phát hành khảo sát: ghi MongoDB, ghi ngay bản OPEN vào Redis ({@link SurveyCache#publish}), nạp sẵn Caffeine của
-     * instance này và số suất quà, để đợt truy cập đầu tiên không dồn xuống DB. Từ đây nội dung bất biến.
+     * instance này, để đợt truy cập đầu tiên không dồn xuống DB. Từ đây nội dung bất biến.
      * Instance khác thấy trạng thái OPEN sau tối đa {@code sally.cache.survey-ttl} (5 giây), và nạp từ Redis.
      */
     public Mono<Survey> open(String id) {
         return modify(id, statusUpdate(SurveyStatus.OPEN))
-                .flatMap(survey -> cache.warmUp(id).then(rewards.prepare(survey)).thenReturn(survey));
+                .flatMap(survey -> cache.warmUp(id).thenReturn(survey));
     }
 
     /**

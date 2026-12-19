@@ -16,18 +16,11 @@ import java.util.Optional;
  * <p>Lưu nguyên một document (câu hỏi nhúng bên trong): đọc một lần là đủ, không cần join. Form có cấu trúc động
  * (mỗi form một bộ câu hỏi khác nhau) nên document của MongoDB hợp hơn bảng quan hệ.
  *
- * @param version     tăng mỗi lần sửa hoặc đổi trạng thái. Chỉ để theo dõi.
- * @param rewardQuota số suất quà cho những người nộp bài và bấm nhận sớm nhất; null là khảo sát không có quà.
- *                    Xem {@code RewardService}.
+ * @param version tăng mỗi lần sửa hoặc đổi trạng thái. Cache trên Redis dùng nó để không ghi bản cũ đè bản mới.
  */
 @Document("surveys")
 public record Survey(@Id String id, String title, SurveyStatus status, int version,
-                     List<Question> questions, Instant updatedAt, Integer rewardQuota) {
-
-    @JsonIgnore
-    public boolean hasReward() {
-        return rewardQuota != null && rewardQuota > 0;
-    }
+                     List<Question> questions, Instant updatedAt) {
 
     @JsonIgnore
     public Optional<Question> question(String questionId) {

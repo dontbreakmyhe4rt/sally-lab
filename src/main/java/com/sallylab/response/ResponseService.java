@@ -1,7 +1,6 @@
 package com.sallylab.response;
 
 import com.sallylab.config.AutosaveProperties;
-import com.sallylab.stats.StatsCounter;
 import com.sallylab.survey.Question;
 import com.sallylab.survey.Survey;
 import com.sallylab.survey.SurveyCache;
@@ -50,24 +49,22 @@ public class ResponseService {
 
     private final ReactiveMongoTemplate mongo;
     private final SurveyCache surveys;
-    private final StatsCounter counter;
     private final AnswerWrites writes;
     private final AnswerDraft draft;
     private final boolean buffered;
 
-    public ResponseService(ReactiveMongoTemplate mongo, SurveyCache surveys, StatsCounter counter, AnswerWrites writes,
+    public ResponseService(ReactiveMongoTemplate mongo, SurveyCache surveys, AnswerWrites writes,
                            AnswerDraft draft, AutosaveProperties props) {
         this.mongo = mongo;
         this.surveys = surveys;
-        this.counter = counter;
         this.writes = writes;
         this.draft = draft;
         this.buffered = props.buffered();
     }
 
     /**
-     * Bắt đầu làm (hoặc mở lại bài đang làm dở). Gọi lại bao nhiêu lần cũng chỉ có một document và chỉ đếm một lượt
-     * "bắt đầu": upsert với {@code $setOnInsert} chỉ ghi khi document chưa tồn tại, và chỉ lần thật sự tạo mới mới đếm.
+     * Bắt đầu làm (hoặc mở lại bài đang làm dở). Gọi lại bao nhiêu lần, từ bao nhiêu tab, cũng chỉ có một document:
+     * upsert với {@code $setOnInsert} chỉ ghi khi document chưa tồn tại.
      */
     public Mono<SurveyResponse> start(String surveyId, String userId) {
         return openSurvey(surveyId).flatMap(survey -> {
@@ -81,7 +78,6 @@ public class ResponseService {
                     .setOnInsert("startedAt", now)
                     .setOnInsert("updatedAt", now);
             return mongo.upsert(byId(id), update, SurveyResponse.class)
-                    .flatMap(result -> result.getUpsertedId() != null ? counter.started(surveyId) : Mono.<Void>empty())
                     .then(mongo.findById(id, SurveyResponse.class))
                     // buffered: tạo bản nháp nếu chưa có, rồi trả bài làm đã gộp bản nháp (mở lại bài dở).
                     .flatMap(saved -> buffered ? draft.rehydrate(saved).then(draft.merge(saved)) : Mono.just(saved));
@@ -115,10 +111,7 @@ public class ResponseService {
 
             String id = SurveyResponse.idOf(surveyId, userId);
             AnswerUpdate update = new AnswerUpdate(id, questionId, value, request.seq(), Instant.now());
-            Mono<SaveResult> saved = buffered ? saveToDraft(update) : saveToMongo(update);
-            return saved.flatMap(result -> result.saved()
-                    ? counter.answerSaved(surveyId).thenReturn(result)
-                    : Mono.just(result));
+            return buffered ? saveToDraft(update) : saveToMongo(update);
         });
     }
 
@@ -177,7 +170,7 @@ public class ResponseService {
 
     /**
      * Nộp bài: IN_PROGRESS -> SUBMITTED bằng một câu findAndModify có điều kiện. Nộp lại (bấm 2 lần, mạng gửi lại)
-     * trả về kết quả cũ, KHÔNG đếm thêm: chỉ request làm đổi trạng thái mới đếm.
+     * trả về kết quả cũ, không ghi gì thêm: chỉ một request làm đổi trạng thái.
      *
      * <p><b>Đối chiếu đầu-cuối:</b> client có thể gửi kèm bản sao câu trả lời nó đang giữ ({@link SubmitRequest}).
      * Trước khi đổi trạng thái, các câu đó được ghi xuống MongoDB bằng CÙNG điều kiện seq như autosave: câu server chưa
@@ -268,7 +261,6 @@ public class ResponseService {
             Query inProgress = byId(current.id()).addCriteria(where("status").is(ResponseStatus.IN_PROGRESS));
             Update update = new Update().set("status", ResponseStatus.SUBMITTED).set("submittedAt", now).set("updatedAt", now);
             return mongo.findAndModify(inProgress, update, FindAndModifyOptions.options().returnNew(true), SurveyResponse.class)
-                    .flatMap(submitted -> counter.submitted(survey, submitted).thenReturn(submitted))
                     // Thua cuộc đua với một request nộp khác cùng lúc: bài đã được nộp, trả lại trạng thái hiện tại.
                     .switchIfEmpty(Mono.defer(() -> findInMongo(surveyId, userId)));
         });

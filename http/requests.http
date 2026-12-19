@@ -14,7 +14,7 @@ Content-Type: application/json
 ### 2. Mở khảo sát (nạp sẵn cache). Từ đây nội dung bất biến: PUT /admin/surveys/{id} trả 409.
 POST http://localhost:8080/admin/surveys/{{surveyId}}/open
 
-### 3. Người dùng mở form (đọc qua cache, đếm lượt xem)
+### 3. Người dùng mở form (đọc qua cache)
 GET http://localhost:8080/surveys/{{surveyId}}
 X-User-Id: alice
 
@@ -43,7 +43,7 @@ Content-Type: application/json
 
 {"value": 1, "seq": 1}
 
-### 8. Nộp bài (gọi lại lần nữa vẫn OK, không đếm thêm).
+### 8. Nộp bài (gọi lại lần nữa vẫn OK, trả lại kết quả cũ).
 # Body không bắt buộc: bản sao câu trả lời client đang giữ, mỗi câu kèm seq cuối. Server bổ sung câu còn thiếu
 # (mất cùng Redis, bị 429/503), câu nào server đã có bản mới hơn hoặc bằng thì giữ nguyên.
 POST http://localhost:8080/surveys/{{surveyId}}/responses/submit
@@ -51,24 +51,3 @@ X-User-Id: alice
 Content-Type: application/json
 
 {"answers": {"q1": {"value": "B", "seq": 2}, "q4": {"value": 1, "seq": 1}}}
-
-### 9. Số liệu
-GET http://localhost:8080/surveys/{{surveyId}}/stats
-
-### 10. Khảo sát có quà: tạo với rewardQuota (số suất), rồi mở như bước 2
-POST http://localhost:8080/admin/surveys
-Content-Type: application/json
-
-{"title": "Khảo sát có quà", "rewardQuota": 100, "questions": [
-  {"id": "q1", "type": "SINGLE_CHOICE", "text": "Bạn hài lòng không?", "required": true, "options": ["Có", "Không"]}
-]}
-
-> {% client.global.set("rewardSurveyId", response.body.id); %}
-
-### 11. Nhận quà (phải nộp bài trước). Kết quả: WON, ALREADY_WON hoặc SOLD_OUT
-POST http://localhost:8080/surveys/{{rewardSurveyId}}/reward
-X-User-Id: alice
-
-### 12. Xem số suất còn lại và mình đã nhận chưa
-GET http://localhost:8080/surveys/{{rewardSurveyId}}/reward
-X-User-Id: alice

@@ -96,7 +96,7 @@ class SurveyCacheTest extends IntegrationTestBase {
 
         // Khảo sát xuất hiện trong DB ngay sau đó, nhưng kết quả "không có" đang được cache: vẫn 404 mà không đọc DB
         // (chống penetration: gọi lại id rác không xuống DB nữa, cho tới khi hết TTL).
-        mongo.insert(new Survey(id, "Xuất hiện sau", SurveyStatus.OPEN, 1, List.of(), Instant.now(), null)).block();
+        mongo.insert(new Survey(id, "Xuất hiện sau", SurveyStatus.OPEN, 1, List.of(), Instant.now())).block();
         web.get().uri("/surveys/{id}", id).exchange().expectStatus().isNotFound();
     }
 
@@ -151,7 +151,7 @@ class SurveyCacheTest extends IntegrationTestBase {
 
         // Lệnh "mở" (version cũ hơn) đến Redis SAU lệnh "đóng": bị bỏ qua.
         Survey staleOpen = new Survey(id, "Thứ tự ghi", SurveyStatus.OPEN, closed.get("version").asInt() - 1,
-                List.of(), Instant.now(), null);
+                List.of(), Instant.now());
         surveyCache.publish(staleOpen).block();
 
         assertThat(redisCopy(id).get("status").asText()).isEqualTo("CLOSED");

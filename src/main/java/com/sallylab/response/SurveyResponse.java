@@ -23,7 +23,7 @@ import java.util.Map;
  *
  * <h2>Ghi phân tán, không có hot key</h2>
  * Hàng chục nghìn người ghi cùng lúc nhưng mỗi người ghi document CỦA MÌNH, nên không tranh chấp nhau. Khác hẳn
- * bộ đếm (mọi người cùng tăng MỘT con số), vì vậy bộ đếm được tách sang Redis: xem {@code StatsCounter}.
+ * bộ đếm (mọi người cùng tăng MỘT con số): cái đó phải tách sang Redis (xem branch {@code full-features}).
  * Khi cần chia shard, khóa shard nên là {@code _id} dạng hashed: các bài làm rải đều trên các shard.
  */
 @Document("responses")

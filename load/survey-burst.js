@@ -8,7 +8,6 @@
 // Thử bỏ cache (đặt sally.cache.survey-ttl rất nhỏ, ví dụ 1ms) để thấy p99 của GET /surveys/{id} và tải MongoDB tăng thế nào.
 // So sánh gom ghi: chạy với sally.autosave.mode=direct rồi =buffered, xem p99 của save-answer và số thao tác ghi của
 // MongoDB (mongostat, cột insert/update) ở hai lần chạy.
-// Khảo sát có quà (rewardQuota): mọi người bấm nhận quà ngay sau khi nộp; xem p99 của claim-reward khi đã hết suất.
 // 429 (rate limit) và 503 (quá tải) là hệ thống TỰ BẢO VỆ, được đếm riêng, không tính là lỗi.
 import http from 'k6/http';
 import { check, sleep } from 'k6';
@@ -48,7 +47,6 @@ export const options = {
     'http_req_failed': ['rate<0.01'],
     'http_req_duration{name:get-survey}': ['p(99)<200'],
     'http_req_duration{name:save-answer}': ['p(99)<300'],
-    'http_req_duration{name:claim-reward}': ['p(99)<200'],
   },
 };
 
@@ -79,12 +77,6 @@ export default function () {
     sleep(Math.random() * 2);   // thời gian người dùng đọc câu tiếp theo
   }
 
-  const submitted = track(http.post(`${BASE}/surveys/${SURVEY}/responses/submit`,
+  track(http.post(`${BASE}/surveys/${SURVEY}/responses/submit`,
     JSON.stringify({ answers: copy }), { headers, tags: { name: 'submit' } }));
-
-  // Khảo sát có quà: bấm nhận ngay sau khi nộp. Không có quà thì API trả 404, bỏ qua.
-  if (submitted.status === 200) {
-    track(http.post(`${BASE}/surveys/${SURVEY}/reward`, null, { headers, tags: { name: 'claim-reward' },
-      responseCallback: http.expectedStatuses(200, 404, 429, 503) }));
-  }
 }

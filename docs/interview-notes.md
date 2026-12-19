@@ -2,6 +2,9 @@
 
 Tự trả lời to trước, rồi mới đọc gợi ý. Con số trong lab là ví dụ; khi phỏng vấn, nói con số thật hoặc nói rõ là ước lượng.
 
+> Branch `main` chỉ có code đọc, ghi và chống quá tải. Câu 7 (bộ đếm), câu 13 (flash sale) và các dòng về bộ đếm, suất
+> quà trong câu 10: code ở branch `full-features`. Vẫn nên ôn vì hay bị hỏi.
+
 ---
 
 ## 1. Kể về hệ thống chịu tải cao anh từng làm
@@ -165,7 +168,7 @@ Người dùng chọn A rồi đổi sang B, nhưng request B tới trước. Kh
 - Shard `responses` theo **hashed `_id`**: ghi rải đều. Đừng shard theo `surveyId` thuần: đợt khảo sát hot dồn vào một shard.
 - Index `{surveyId, status}` cho đếm và xuất kết quả.
 
-## 7. Bộ đếm: vì sao Redis? Mất dữ liệu thì sao?
+## 7. Bộ đếm: vì sao Redis? Mất dữ liệu thì sao? (code: branch `full-features`)
 
 - Hàng chục nghìn lần `$inc` vào **một** document MongoDB thì xếp hàng trên document đó. Redis `HINCRBY` trong RAM, vài micro giây.
 - Người xem duy nhất: HyperLogLog (`PFADD`/`PFCOUNT`), ~12KB mỗi khảo sát dù có hàng triệu người, sai số ~0,81%.
@@ -199,9 +202,9 @@ Người dùng chọn A rồi đổi sang B, nhưng request B tới trước. Kh
 |---|---|
 | Đọc form | Caffeine vẫn phục vụ; khi trượt thì đọc Redis lỗi và chuyển sang MongoDB (gộp tải nên không dồn). Mở/đóng khảo sát vẫn chạy, chỉ không ghi được bản Redis |
 | Lưu câu trả lời | Chế độ buffered tự chuyển sang ghi thẳng MongoDB (chậm hơn, vẫn đúng); nộp bài tạm lỗi |
-| Nhận quà | Báo lỗi, người dùng bấm lại sau; không bao giờ phát thừa |
+| Nhận quà (`full-features`) | Báo lỗi, người dùng bấm lại sau; không bao giờ phát thừa |
 | Rate limit | Cho qua (fail-open); lớp load shedding vẫn bảo vệ instance |
-| Bộ đếm | Mất các lượt đếm trong lúc sập (timeout 300ms, lỗi chỉ log); đọc số liệu dùng ảnh chụp MongoDB |
+| Bộ đếm (`full-features`) | Mất các lượt đếm trong lúc sập (timeout 300ms, lỗi chỉ log); đọc số liệu dùng ảnh chụp MongoDB |
 
 Nguyên tắc: **đếm là việc phụ, không được làm hỏng việc chính**.
 
@@ -224,7 +227,7 @@ Nguyên tắc: **đếm là việc phụ, không được làm hỏng việc ch�
 > chỉ đặt trước MongoDB cho đúng những việc MongoDB làm kém: hàng nghìn người cùng sửa một con số, và gom nhiều lần ghi
 > nhỏ thành ít lần ghi lớn."
 
-## 13. Flash sale: N suất, hàng nghìn người tranh
+## 13. Flash sale: N suất, hàng nghìn người tranh (code: branch `full-features`)
 
 Lab: "100 người nộp bài và bấm nhận quà sớm nhất".
 

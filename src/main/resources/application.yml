@@ -29,10 +29,6 @@ sally:
     # Bản khảo sát ghi vào Redis ngay lúc mở (và ghi lại lúc đóng), đọc khi Caffeine trượt. Nội dung bất biến nên TTL dài
     # được; hết hạn hay mất key thì đọc MongoDB. Đặt dài hơn thời gian một đợt khảo sát.
     survey-redis-ttl: 30d
-  stats:
-    # Bộ đếm sống trên Redis; định kỳ chép tổng sang MongoDB để báo cáo và để không mất khi Redis mất dữ liệu.
-    flush-interval-ms: 5000
-    flush-batch-size: 500
   autosave:
     # direct: mỗi lần lưu một câu là một lần ghi MongoDB.
     # buffered: ghi Redis (bản nháp + stream) rồi trả lời ngay; consumer gom thành bulkWrite sang MongoDB.
@@ -51,10 +47,6 @@ sally:
     max-deliveries: 10
     # Bản nháp trên Redis. Hết hạn cũng không sao: lần lưu sau dựng lại từ MongoDB.
     draft-ttl: 24h
-  reward:
-    # Cờ "hết suất" trong JVM: các request bấm sau đó trả lời ngay, không gọi Redis. Hết hạn để suất được trả lại (ghi
-    # MongoDB lỗi) vẫn có người nhận.
-    sold-out-ttl: 10s
   protection:
     # Quá chừng này request đang xử lý cùng lúc trên một instance thì trả 503 ngay (load shedding).
     max-in-flight: 2000
