@@ -1,6 +1,6 @@
 # Hướng dẫn đọc sally-lab (khoảng 2 giờ)
 
-31 file Java chính, 8 file test. Đọc theo thứ tự dưới đây; mỗi file có chú thích giải thích "vì sao" ngay trong code.
+31 file Java chính, 9 file test. Đọc theo thứ tự dưới đây; mỗi file có chú thích giải thích "vì sao" ngay trong code.
 
 Sơ đồ từng luồng: [`DIAGRAMS.md`](DIAGRAMS.md). Branch `main` chỉ có phần đọc, ghi và chống quá tải. Bộ đếm/thống kê và suất quà nằm ở branch `full-features`.
 
@@ -29,7 +29,7 @@ Sơ đồ từng luồng: [`DIAGRAMS.md`](DIAGRAMS.md). Branch `main` chỉ có 
 | Key | Kiểu | Dùng cho |
 |---|---|---|
 | `survey:{id}` | String (JSON) | Bản khảo sát đã phát hành; admin ghi một lần lúc mở (TTL tới `closesAt` + 1 ngày), xóa khi đóng tay; đọc khi Caffeine trượt |
-| `draft:{surveyId:userId}` | Hash | Bản nháp bài làm: `_status`, `_deadline`, `s:{qid}` seq, `v:{qid}` giá trị, `t:{qid}` thời điểm |
+| `draft:{surveyId:userId}` | Hash | Bản nháp bài làm: `_status`, `_deadline`, `a:{qid}` = `"seq\|thời điểm\|giá trị JSON"`. Hết hạn lúc `deadline` + 10 phút, xóa ngay khi nộp xong |
 | `answers:stream` | Stream + group `answer-writers` | Câu trả lời chờ ghi MongoDB |
 | `answers:dead` | Stream | Bản ghi hỏng hoặc lỗi quá 10 lần |
 | `rl:{userId}` | Hash | Xô token của rate limit |
@@ -68,14 +68,16 @@ Test: `openSurvey_cannotBeEdited_...`, `draftSurvey_canBeEdited_...`, `closingAS
 3. `AnswerStreamConsumer`: đọc tối đa 500 bản ghi → gộp theo câu → `bulkWrite` không theo thứ tự → `XACK` + `XDEL`.
    `reclaim` mỗi 10 giây nhận lại bản ghi treo quá 30 giây; quá 10 lần thì chuyển sang `answers:dead`.
 4. `find`: MongoDB gộp với bản nháp.
-5. `submit`: kiểm tra bản sao câu trả lời client gửi kèm (nếu có) → khóa bản nháp → đẩy hết câu trong bản nháp
-   **và bản sao của client** xuống MongoDB trong một `bulkWrite` (bản sao có thêm điều kiện `deadline > now − grace`,
-   bản nháp thì không vì đã được nhận trước giờ) → kiểm tra câu bắt buộc (bỏ qua nếu đã hết giờ) → `findAndModify`
-   `IN_PROGRESS → SUBMITTED` → đánh dấu bản nháp đã nộp. Lỗi thì mở khóa. Bản sao là đối chiếu đầu-cuối: Redis mất câu
-   đã báo "lưu thành công" thì câu đó vẫn có ở client và được bổ sung khi nộp.
+5. `submit`: kiểm tra bản sao câu trả lời client gửi kèm (nếu có) → **khóa** bản nháp (`SUBMITTING`, từ đây lưu câu bị
+   409) → đọc document MongoDB và bản nháp **một lần** → so trong bộ nhớ (`AnswerWrites#newerThan`): câu nào trong bản
+   nháp hoặc bản sao có seq lớn hơn MongoDB (bản sao chỉ tính khi chưa quá `deadline + grace`) → kiểm tra câu bắt buộc
+   (bỏ qua nếu đã hết giờ) → **một** `findAndModify` (`AnswerWrites#submit`): `$set` các câu còn thiếu + `SUBMITTED`,
+   điều kiện `IN_PROGRESS` và seq của từng câu được ghi → không khớp (consumer vừa ghi chen vào) thì đọc lại, tối đa 3 lần
+   → **xóa** bản nháp. Lỗi thì mở khóa. Bình thường không có câu nào thiếu: cả lần nộp là 1 lần đọc + 1 lần ghi.
+   Khóa trước, xóa sau: xóa trước thì một lần lưu chen vào sẽ dựng lại bản nháp (vẫn IN_PROGRESS) và bị mất.
 
 Chế độ `direct`: bước 2 là một `updateFirst` có điều kiện trên MongoDB (`IN_PROGRESS`, `deadline > now − grace`, seq),
-không có bước 3, 4; bước 5 bỏ phần bản nháp (vẫn ghi bản sao của client, có ích khi request lưu bị 429/503 mà client
+không có bước 3, 4; bước 5 bỏ phần bản nháp (vẫn so bản sao của client, có ích khi request lưu bị 429/503 mà client
 chưa gửi lại).
 
 Test: `ResponseFlowTest` (buffered), `DirectResponseFlowTest` (direct, cùng các test), `BufferedAutosaveTest`.
@@ -121,11 +123,11 @@ Test: `RateLimitTest`.
 | 6 | `response/AnswerWrites` | Điều kiện seq làm ghi giao hoán, idempotent; `bulkWrite` không theo thứ tự |
 | 7 | `response/AnswerDraft` | Vì sao cần bản nháp; 4 script Lua |
 | 8 | `response/AnswerStreamConsumer` | Consumer group, XACK sau khi ghi, reclaim, dead-letter, vì sao không BLOCK |
-| 9 | `response/ResponseService` | Hai chế độ; `submitBuffered`; Redis lỗi thì ghi thẳng; hạn nộp và grace |
+| 9 | `response/ResponseService` | Hai chế độ; `submitAnswers` (khóa trước, xóa sau), `finish` (so trong bộ nhớ, 1 lần ghi); Redis lỗi thì ghi thẳng; hạn nộp và grace |
 | 10 | `response/AutoSubmitter` | Nộp hộ không cần khóa phân tán |
 | 11 | `response/AnswerValidator` | Không tin dữ liệu client |
 | 12 | `web/LoadSheddingFilter`, `web/RateLimitFilter` | Little's Law; token bucket; fail-open; không giới hạn nộp bài |
-| 13 | 8 file test | Đối chiếu mỗi test với L1–L6 |
+| 13 | 9 file test | Đối chiếu mỗi test với L1–L6 |
 | 14 | `load/survey-burst.js` | Kịch bản bắn tải; 429 và 503 không tính là lỗi |
 
 ## 5. Phá thử: sửa một chỗ, đoán test nào đỏ
@@ -135,11 +137,14 @@ Test: `RateLimitTest`.
 | `AnswerWrites#newerOnly`: bỏ điều kiện `orOperator(... seq ...)` | `DirectResponseFlowTest.autosave_outOfOrderRequests_...` (buffered vẫn xanh vì Lua đã chặn trước. Nhưng vẫn sai: consumer nhận lại một bản ghi cũ sau khi câu mới đã ghi thì đè mất câu mới) |
 | Script `SAVE` trong `AnswerDraft`: bỏ dòng `if current >= ...` | `ResponseFlowTest.autosave_outOfOrderRequests_...` |
 | `AnswerStreamConsumer#process`: XACK trước khi `applyAll` | Không test nào đỏ. Vì sao vẫn sai? (consumer chết sau XACK là mất câu) |
-| `ResponseService#submitBuffered`: bỏ bước đẩy bản nháp | `submit_twice_...` có thể đỏ (thiếu câu bắt buộc nếu consumer chưa kịp ghi) |
-| `ResponseService#submitBuffered`: chỉ đẩy bản nháp, bỏ `fromClient` | `answersLostWithRedis_areRecoveredFromTheClientsCopy_onSubmit`, `submit_withTheClientsCopy_...` |
+| `ResponseService#submitAnswers`: không đọc bản nháp (chỉ so MongoDB với bản sao) | `answersStillOnlyInTheDraft_areSubmitted_evenWithoutTheClientsCopy` |
+| `ResponseService#finish`: bỏ `fromClient` khỏi danh sách so | `answersLostWithRedis_areRecoveredFromTheClientsCopy_onSubmit`, `submit_withTheClientsCopy_...` |
+| `ResponseService#submitAnswers`: xóa bản nháp TRƯỚC khi nộp thay vì khóa | Không test nào đỏ. Vì sao vẫn sai? (một lần lưu chen vào dựng lại bản nháp IN_PROGRESS, được báo 200, rồi consumer ghi câu đó thì bị chặn vì bài đã SUBMITTED) |
+| `AnswerWrites#newerThan`: bỏ phần so seq, trả về mọi ứng viên | `submit_withAFullCopyThatMatchesTheServer_costsExactlyOneWrite` và hầu hết test nộp bài (câu trùng seq lọt vào lệnh ghi, điều kiện seq của lệnh không khớp, đọc lại 3 lần rồi 503) |
+| `AnswerWrites#submit`: bỏ điều kiện seq của từng câu | Không test nào đỏ. Vì sao vẫn sai? (consumer hoặc lần ghi thẳng lúc Redis lỗi ghi bản mới hơn giữa lúc đọc và lúc ghi, rồi lệnh nộp đè bản cũ lên) |
 | `ResponseService#clientCopy`: bỏ kiểm tra `survey.question(...)` | `submit_withAnInvalidCopy_...` (và tệ hơn: mã câu lạ được ghép vào đường dẫn trường MongoDB) |
 | `ResponseService#start`: dùng `insert` thay cho upsert `$setOnInsert` | `manyConcurrentStarts_...` (19 request lỗi trùng khóa) |
-| `ResponseService#submitInMongo`: bỏ nhánh `status == SUBMITTED` và bỏ điều kiện `IN_PROGRESS` | `submit_twice_...` (thời điểm nộp bị ghi lại) |
+| `ResponseService#finish` và `AnswerWrites#submit`: bỏ nhánh `status == SUBMITTED` và bỏ điều kiện `IN_PROGRESS` | `submit_twice_...` (thời điểm nộp bị ghi lại) |
 | `LocalCache#get`: bỏ `defaultIfEmpty` (không cache "không có") | `LocalCacheTest.emptyResult_isCachedToo`, `unknownSurvey_isCachedAsNotFound_...` |
 | `LocalCache#get`: bỏ `cache.get(key, ...)`, gọi thẳng loader | `LocalCacheTest.concurrentMisses_...` (100 lần tải thay vì 1) |
 | `SurveyCache#loadFromRedisOrMongo`: đọc MongoDB xong ghi lại Redis | `whenRedisLosesTheCopy_...` đỏ. Vì sao còn sai hơn thế? (đọc bản OPEN, admin đóng tay và xóa key, rồi bản OPEN cũ được ghi lại lên Redis tới hết TTL) |
@@ -147,8 +152,9 @@ Test: `RateLimitTest`.
 | `SurveyCache#unpublish`: bỏ bước `local.evict` | `closingASurvey_isSeenImmediately_...` (vẫn nhận câu trả lời sau khi đóng, tới khi hết TTL Caffeine) |
 | `SurveyAdminService#open`: bỏ điều kiện `status = DRAFT` | `anOpenSurvey_cannotBeOpenedAgain_...` (mở lại đổi `closesAt`: bản cache hết bất biến) |
 | `ResponseService#start`: `set("deadline", ...)` thay cho `setOnInsert` | `start_setsADeadline_thatRestartingDoesNotReset` (tải lại trang là có thêm giờ) |
+| `AnswerDraft#rehydrate`: dựng cả bài đã SUBMITTED | `draft_isDeletedOnSubmit_andLateSavesAreRejectedWithoutRebuildingIt` |
 | Script `SAVE`: bỏ dòng kiểm tra `_deadline` | `ResponseFlowTest.autosave_isAcceptedWithinTheGrace_andRejectedAfterIt` (direct vẫn xanh) |
-| `AnswerWrites#applyAll`: gộp chung bản nháp và bản sao trước khi ghi | Không test nào đỏ. Vì sao vẫn sai? (câu trong bản sao có seq lớn hơn nhưng quá hạn thay chỗ câu hợp lệ trong bản nháp; không lệnh nào được ghi) |
-| `ResponseService#submitInMongo`: luôn kiểm tra câu bắt buộc | `submit_afterTheGrace_...`, `abandonedResponse_...` (job không bao giờ nộp được bài thiếu câu) |
+| `ResponseService#finish`: nhận bản sao cả khi đã quá `deadline + grace` | `submit_afterTheGrace_needsNoRequiredAnswers_andIgnoresTheLateCopy` |
+| `ResponseService#finish`: luôn kiểm tra câu bắt buộc | `submit_afterTheGrace_...`, `abandonedResponse_...` (job không bao giờ nộp được bài thiếu câu) |
 | `RateLimitFilter#isLimitedWrite`: bỏ điều kiện `/submit` | `submit_isNeverRateLimited_...` |
 | `SurveyAdminService#open`: bỏ `cache.warmUp` | Không test nào đỏ: Redis đã có bản từ `publish`. Chỉ chậm hơn ở request đầu tiên |

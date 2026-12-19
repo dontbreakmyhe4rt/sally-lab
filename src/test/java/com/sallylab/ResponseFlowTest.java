@@ -11,6 +11,7 @@ import reactor.core.publisher.Flux;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
@@ -25,6 +26,7 @@ import static org.springframework.data.mongodb.core.query.Criteria.where;
 class ResponseFlowTest extends IntegrationTestBase {
 
     @Autowired ResponseService responses;
+    @Autowired MongoCommandLog commands;
 
     @Test
     void autosave_outOfOrderRequests_keepTheLatestAnswer() {
@@ -161,6 +163,28 @@ class ResponseFlowTest extends IntegrationTestBase {
         answer(survey, user, "q1", "\"A\"", 2).expectStatus().isEqualTo(409);
         assertThat(second.answersOrEmpty().get("q1").value()).isEqualTo("C");
         assertThat(second.answersOrEmpty().get("q4").value()).isEqualTo(4);
+    }
+
+    @Test
+    void submit_withAFullCopyThatMatchesTheServer_costsExactlyOneWrite() {
+        String survey = createOpenSurvey("Một lệnh ghi");
+        String user = newUser();
+        start(survey, user).expectStatus().isOk();
+        answer(survey, user, "q1", "\"A\"", 1).expectStatus().isOk();
+        answer(survey, user, "q3", "\"góp ý\"", 1).expectStatus().isOk();
+        answer(survey, user, "q4", "5", 1).expectStatus().isOk();
+        // buffered: chờ consumer ghi xong (những lệnh đó là của autosave, không tính vào lần nộp).
+        await().atMost(Duration.ofSeconds(10)).until(() ->
+                stored(survey, user).answersOrEmpty().keySet().containsAll(List.of("q1", "q3", "q4")));
+        long before = commands.writesMentioning(SurveyResponse.idOf(survey, user));
+
+        // Client gửi CẢ danh sách câu trả lời, trùng với server: so trong bộ nhớ, không câu nào phải ghi thêm.
+        submitWithCopy(survey, user, """
+                {"q1": {"value": "A", "seq": 1}, "q3": {"value": "góp ý", "seq": 1}, "q4": {"value": 5, "seq": 1}}""")
+                .expectStatus().isOk().expectBody().jsonPath("$.status").isEqualTo("SUBMITTED");
+
+        // Một findAndModify duy nhất đổi trạng thái (thay vì một lệnh cho mỗi câu trong bản nháp và bản sao).
+        assertThat(commands.writesMentioning(SurveyResponse.idOf(survey, user)) - before).isEqualTo(1);
     }
 
     @Test

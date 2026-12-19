@@ -55,8 +55,9 @@ sally:
     reclaim-interval-ms: 10000
     reclaim-min-idle: 30s
     max-deliveries: 10
-    # Bản nháp trên Redis. Hết hạn cũng không sao: lần lưu sau dựng lại từ MongoDB.
-    draft-ttl: 24h
+    # Bản nháp trên Redis sống tới hạn nộp + chừng này (và bị xóa ngay khi nộp xong). Phải dài hơn hẳn grace + chu kỳ job
+    # tự nộp + độ trễ consumer, vì job nộp hộ đọc bản nháp để lấy các câu còn trong hàng đợi.
+    draft-keep-after-deadline: 10m
   protection:
     # Quá chừng này request đang xử lý cùng lúc trên một instance thì trả 503 ngay (load shedding).
     max-in-flight: 2000

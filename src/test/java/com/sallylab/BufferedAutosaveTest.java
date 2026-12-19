@@ -142,4 +142,63 @@ class BufferedAutosaveTest extends IntegrationTestBase {
                 .jsonPath("$.status").isEqualTo("SUBMITTED")
                 .jsonPath("$.answers.q4.value").isEqualTo(5);
     }
+
+    // ------------------------------------------------------------------ bản nháp: dung lượng và vòng đời
+
+    @Test
+    void answersStillOnlyInTheDraft_areSubmitted_evenWithoutTheClientsCopy() {
+        String survey = createOpenSurvey("Consumer chậm");
+        String user = newUser();
+        start(survey, user).expectStatus().isOk();
+        String responseId = SurveyResponse.idOf(survey, user);
+
+        // Giả lập consumer chậm: câu đã vào bản nháp (đã báo lưu thành công) nhưng chưa xuống MongoDB. Ghi thẳng vào
+        // bản nháp, không qua stream, để consumer không ghi giúp.
+        long now = System.currentTimeMillis();
+        redis.<String, String>opsForHash().putAll("draft:" + responseId, Map.of(
+                "a:q1", "1|" + now + "|\"B\"",
+                "a:q4", "1|" + now + "|4")).block();
+
+        // Không có bản sao (như khi job nộp hộ): các câu vẫn được ghi, lấy từ bản nháp.
+        submit(survey, user).expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.status").isEqualTo("SUBMITTED")
+                .jsonPath("$.answers.q1.value").isEqualTo("B")
+                .jsonPath("$.answers.q4.value").isEqualTo(4);
+    }
+
+    @Test
+    void draft_isDeletedOnSubmit_andLateSavesAreRejectedWithoutRebuildingIt() {
+        String survey = createOpenSurvey("Xóa bản nháp");
+        String user = newUser();
+        start(survey, user).expectStatus().isOk();
+        answer(survey, user, "q1", "\"A\"", 1).expectStatus().isOk();
+        answer(survey, user, "q4", "3", 1).expectStatus().isOk();
+        String draft = "draft:" + SurveyResponse.idOf(survey, user);
+
+        submit(survey, user).expectStatus().isOk();
+        assertThat(redis.hasKey(draft).block()).isFalse();
+
+        // Lần lưu đến muộn: không thấy bản nháp, đọc MongoDB thấy SUBMITTED, 409, và KHÔNG dựng lại bản nháp.
+        answer(survey, user, "q1", "\"B\"", 2).expectStatus().isEqualTo(409);
+        assertThat(redis.hasKey(draft).block()).isFalse();
+    }
+
+    @Test
+    void draft_expiresWithTheDeadline_andKeepsOneFieldPerAnswer() {
+        String survey = createOpenSurvey("Vòng đời bản nháp", 600, null);
+        String user = newUser();
+        start(survey, user).expectStatus().isOk();
+        answer(survey, user, "q1", "\"A\"", 1).expectStatus().isOk();
+        answer(survey, user, "q1", "\"C\"", 2).expectStatus().isOk();
+        String draft = "draft:" + SurveyResponse.idOf(survey, user);
+
+        // Hết hạn lúc deadline (10 phút nữa) + draft-keep-after-deadline (10 phút), không phải một TTL cố định.
+        assertThat(redis.getExpire(draft).block()).isBetween(Duration.ofSeconds(1180), Duration.ofSeconds(1200));
+        // Mỗi câu một trường "seq|thời điểm|giá trị": 50 câu vẫn dưới ngưỡng listpack của Redis.
+        Map<Object, Object> fields = redis.opsForHash().entries(draft)
+                .collectMap(Map.Entry::getKey, Map.Entry::getValue).block();
+        assertThat(fields).containsOnlyKeys("_status", "_deadline", "a:q1");
+        assertThat((String) fields.get("a:q1")).startsWith("2|").endsWith("|\"C\"");
+    }
 }

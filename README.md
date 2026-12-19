@@ -32,7 +32,11 @@ PUT .../answers/{qid} ─► Redis (1 script Lua): kiểm tra seq, ghi bản nh�
                  ┌────────────── HẾT GIỜ ──────────────────────────────┐
 bắt đầu ─► deadline = min(bây giờ + thời gian làm bài, closesAt), giờ server, $setOnInsert
 lưu câu ─► quá deadline + grace (30s) → 409, kiểm tra ngay trong script Lua / điều kiện update
-AutoSubmitter (10s/lần) ─► bài IN_PROGRESS quá deadline + grace ─► đẩy bản nháp, nộp hộ
+AutoSubmitter (10s/lần) ─► bài IN_PROGRESS quá deadline + grace ─► nộp hộ (lấy cả câu còn trong bản nháp)
+
+                 ┌────────────── NỘP BÀI: 1 LẦN ĐỌC + 1 LẦN GHI ───────┐
+submit ─► khóa bản nháp ─► đọc MongoDB + bản nháp ─► so trong bộ nhớ với bản sao của client
+       ─► 1 findAndModify: $set câu còn thiếu (thường là 0) + SUBMITTED ─► xóa bản nháp
 
                  ┌────────────── BẢO VỆ KHI QUÁ TẢI ───────────────────┐
 mọi request ─► LoadSheddingFilter (quá N request đang xử lý → 503; quá 3s → 503)
@@ -53,8 +57,10 @@ mọi request ─► LoadSheddingFilter (quá N request đang xử lý → 503; 
 | Bấm "bắt đầu", "nộp" nhiều lần | Trùng bài làm, nộp hai lần | `_id = surveyId:userId`; nộp bằng update có điều kiện `IN_PROGRESS → SUBMITTED` | `ResponseService` |
 | **#1** MongoDB không chịu nổi số lần ghi câu trả lời | 5.000 lần ghi/giây là 5.000 lượt qua mạng và 5.000 lần ghi nhật ký | Gom ghi: Redis Stream + consumer group, `bulkWrite` không theo thứ tự 500 câu/lô; bản nháp trên Redis để người dùng đọc lại thấy ngay | `response/AnswerDraft`, `AnswerStreamConsumer`, `AnswerWrites` |
 | **#1** Consumer chết, bản ghi lỗi | Mất câu trả lời | Ghi xong mới XACK; bản ghi treo quá 30 giây được consumer khác nhận lại; giao quá 10 lần vẫn lỗi thì chuyển sang dead-letter | `AnswerStreamConsumer#reclaim` |
-| **#1** Nộp bài khi câu trả lời còn trong hàng đợi | Thiếu câu, hoặc câu đến sau sửa bài đã nộp | Khóa bản nháp → đẩy hết câu xuống MongoDB → đổi trạng thái | `ResponseService#submitBuffered` |
-| **#1** Redis mất câu đã báo "lưu thành công" (cửa sổ AOF ~1 giây, chuyển sang replica) | Bài nộp thiếu câu | Đối chiếu đầu-cuối: khi nộp, client gửi kèm bản sao câu trả lời; server bổ sung câu thiếu bằng cùng điều kiện `seq` | `ResponseService#submit`, `SubmitRequest` |
+| **#1** Nộp bài khi câu trả lời còn trong hàng đợi | Thiếu câu, hoặc câu đến sau sửa bài đã nộp | Khóa bản nháp → đọc MongoDB và bản nháp → câu MongoDB chưa có được ghi CÙNG lệnh đổi trạng thái → xóa bản nháp | `ResponseService#submitAnswers`, `#finish` |
+| **#1** Redis mất câu đã báo "lưu thành công" (cửa sổ AOF ~1 giây, chuyển sang replica) | Bài nộp thiếu câu | Đối chiếu đầu-cuối: khi nộp, client gửi kèm bản sao câu trả lời; server so trong bộ nhớ theo `seq`, chỉ ghi câu thiếu | `ResponseService#submit`, `AnswerWrites#newerThan` |
+| Cả ca nộp cùng lúc, mỗi bài gửi kèm cả danh sách câu trả lời | Biến mỗi câu thành một lệnh ghi: 10.000 bài × 50 câu = nửa triệu lệnh gần như vô ích | So trong bộ nhớ rồi ghi phần chênh lệch cùng lệnh đổi trạng thái: **mỗi lần nộp 1 lần đọc + 1 lần ghi**. Document đổi giữa chừng thì đọc lại, thử tối đa 3 lần | `AnswerWrites#submit` |
+| Bản nháp trên Redis phình theo số bài | Bộ nhớ cộng dồn qua các ca thi | **Xóa bản nháp khi nộp xong**; hết hạn theo `deadline` + 10 phút thay cho 24 giờ cố định; **một trường mỗi câu** (`a:{qid} = "seq\|thời điểm\|giá trị"`, ~3KB/bài 50 câu). Bộ nhớ chỉ tỉ lệ với số người đang làm bài | `response/AnswerDraft` |
 | **#3** Tải vượt sức chịu | Hàng đợi dài ra, sập dây chuyền | Giới hạn số request đang xử lý, cắt request quá lâu, trả 503 sớm; pool MongoDB nhỏ, chờ kết nối tối đa 200ms | `web/LoadSheddingFilter`, `application.yml` |
 | **#3** Một người (bot) gửi hàng nghìn request | Chiếm sức ghi của mọi người | Token bucket trên Redis cho mỗi người, 429 + `Retry-After`; Redis lỗi thì cho qua | `web/RateLimitFilter` |
 
@@ -118,6 +124,7 @@ k6 run -e BASE=http://localhost:8080 -e SURVEY=<surveyId> load/survey-burst.js
 | `ResponseFlowTest.submit_anOlderClientCopy_doesNotOverwriteANewerAnswer` | Bản sao cũ (tab cũ) không đè câu mới hơn |
 | `ResponseFlowTest.submit_withAnInvalidCopy_isRejected_andTheResponseStaysEditable` | Bản sao sai thì 400, bài không bị khóa |
 | `ResponseFlowTest.manyConcurrentStarts_forTheSameUser_createOneDocument` | 20 request song song → 1 document |
+| `ResponseFlowTest.submit_withAFullCopyThatMatchesTheServer_costsExactlyOneWrite` | Nộp kèm cả danh sách mà chỉ tốn đúng 1 lệnh ghi MongoDB (đếm bằng `MongoCommandLog`) |
 | `ResponseFlowTest.start_setsADeadline_thatRestartingDoesNotReset` / `deadline_isCappedByTheEndOfTheExamWindow` | Hạn nộp theo giờ server, không chạy lại; không quá hạn chót đợt thi |
 | `ResponseFlowTest.start_afterTheExamWindowCloses_isRejected` | Hết giờ là tự đóng, không ai phải bấm |
 | `ResponseFlowTest.autosave_isAcceptedWithinTheGrace_andRejectedAfterIt` | Request sát giờ vẫn được nhận; quá grace thì 409 |
@@ -129,6 +136,9 @@ k6 run -e BASE=http://localhost:8080 -e SURVEY=<surveyId> load/survey-burst.js
 | `BufferedAutosaveTest.malformedRecord_goesToTheDeadLetterStream_withoutBlockingOthers` | #1 Bản ghi hỏng không chặn hàng đợi |
 | `BufferedAutosaveTest.whenTheDraftIsLost_itIsRebuiltFromMongo_andOldRequestsAreStillRejected` | #1 Mất bản nháp: dựng lại từ MongoDB |
 | `BufferedAutosaveTest.answersLostWithRedis_areRecoveredFromTheClientsCopy_onSubmit` | #1 Redis mất câu đã báo thành công: nộp kèm bản sao thì đủ câu |
+| `BufferedAutosaveTest.answersStillOnlyInTheDraft_areSubmitted_evenWithoutTheClientsCopy` | Consumer chậm, không có bản sao (job nộp hộ): câu trong bản nháp vẫn được nộp |
+| `BufferedAutosaveTest.draft_isDeletedOnSubmit_andLateSavesAreRejectedWithoutRebuildingIt` | Nộp xong xóa bản nháp; lưu đến muộn bị 409, không dựng lại bản nháp |
+| `BufferedAutosaveTest.draft_expiresWithTheDeadline_andKeepsOneFieldPerAnswer` | Bản nháp hết hạn theo hạn nộp; một trường mỗi câu |
 | `RateLimitTest.tooManyWritesFromOneUser_get429WithRetryAfter_andOtherUsersAreUnaffected` | #3 Spam bị chặn, người khác không ảnh hưởng |
 | `RateLimitTest.submit_isNeverRateLimited_evenWhenTheBucketIsEmpty` | #3 Hết token vẫn nộp được bài |
 | `LoadSheddingFilterTest` (3 test, không cần Docker) | #3 Quá ngưỡng trả 503 ngay; request quá lâu bị cắt; health check luôn qua |

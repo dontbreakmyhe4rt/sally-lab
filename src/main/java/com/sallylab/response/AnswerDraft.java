@@ -27,13 +27,23 @@ import java.util.Map;
  *
  * <h2>Dữ liệu</h2>
  * <pre>
- *  draft:{surveyId:userId}  HASH  _status       IN_PROGRESS | SUBMITTING | SUBMITTED
+ *  draft:{surveyId:userId}  HASH  _status       IN_PROGRESS | SUBMITTING
  *                                 _deadline     hạn nộp (epoch milli), chép từ document lúc dựng bản nháp
- *                                 s:{qid}       seq đang lưu
- *                                 v:{qid}       giá trị (JSON)
- *                                 t:{qid}       thời điểm (epoch milli)
+ *                                 a:{qid}       "seq|thời điểm (epoch milli)|giá trị JSON"
  *  answers:stream           STREAM  rid, qid, seq, v, t    (consumer đọc, ghi MongoDB theo lô)
  * </pre>
+ *
+ * <h2>Dung lượng</h2>
+ * <ul>
+ *   <li><b>Một trường cho mỗi câu</b> (không tách seq, giá trị, thời điểm thành 3 trường): bài 50 câu là 52 trường, dưới
+ *       ngưỡng {@code hash-max-listpack-entries} (128) nên Redis giữ dạng listpack gọn, khoảng 3KB thay vì ~10KB.
+ *       Giá trị JSON có thể chứa {@code |}: chỉ tách ở hai dấu đầu tiên.</li>
+ *   <li><b>Sống theo hạn nộp</b>, không theo một TTL cố định: hết hạn lúc {@code max(deadline, bây giờ)} +
+ *       {@code draft-keep-after-deadline}, đặt một lần khi dựng.</li>
+ *   <li><b>Xóa ngay khi nộp xong</b> ({@link #delete}). Bộ nhớ chỉ tỉ lệ với số người ĐANG làm bài. Bài đã nộp không
+ *       bao giờ được dựng lại bản nháp, nên lần lưu đến muộn đọc MongoDB, thấy SUBMITTED và bị từ chối.</li>
+ * </ul>
+ * Không bật eviction ({@code maxmemory-policy}) cho dữ liệu này: đây là câu trả lời chưa bền, không phải cache.
  *
  * <p>Kiểm tra trạng thái, hạn nộp, seq, ghi bản nháp và XADD nằm trong MỘT script Lua: Redis chạy script nguyên khối,
  * không có request nào chen vào giữa "kiểm tra" và "ghi". Lưu ý khi chạy Redis Cluster: script chỉ được đụng key cùng
@@ -46,52 +56,50 @@ public class AnswerDraft {
     static final long SAVED = 0;
     /** Không có bản nháp: chưa bắt đầu làm, hoặc bản nháp đã hết hạn hay Redis mất dữ liệu (dựng lại từ MongoDB). */
     static final long NO_DRAFT = -1;
-    /** Bài đang nộp hoặc đã nộp. */
+    /** Bài đang nộp. */
     static final long LOCKED = -2;
     /** Đã quá hạn nộp + grace. */
     static final long EXPIRED = -3;
 
     static final String IN_PROGRESS = "IN_PROGRESS";
     static final String SUBMITTING = "SUBMITTING";
-    static final String SUBMITTED = "SUBMITTED";
-
-    private static final String STATUS = "_status";
 
     /**
-     * KEYS: draft, stream. ARGV: qid, seq, valueJson, atMillis, responseId, ttlSeconds, cutoffMillis.
+     * KEYS: draft, stream. ARGV: qid, seq, valueJson, atMillis, responseId, cutoffMillis.
      * Hạn nộp ({@code _deadline}) được kiểm tra NGAY TRONG script, cùng lúc với trạng thái và seq: không có khoảng hở.
      * cutoff = giờ server − grace, do ứng dụng truyền vào (cùng đồng hồ với điều kiện ở chế độ direct).
+     * Không đặt lại TTL: hạn nộp không đổi nên thời điểm hết hạn đã đặt một lần lúc dựng bản nháp.
      */
     private static final RedisScript<Long> SAVE = RedisScript.of("""
             local status = redis.call('HGET', KEYS[1], '_status')
             if not status then return -1 end
             if status ~= 'IN_PROGRESS' then return -2 end
             local deadline = tonumber(redis.call('HGET', KEYS[1], '_deadline') or '0')
-            if deadline < tonumber(ARGV[7]) then return -3 end
-            local current = tonumber(redis.call('HGET', KEYS[1], 's:' .. ARGV[1]) or '0')
+            if deadline < tonumber(ARGV[6]) then return -3 end
+            local packed = redis.call('HGET', KEYS[1], 'a:' .. ARGV[1])
+            local current = 0
+            if packed then current = tonumber(string.match(packed, '^(%d+)|')) or 0 end
             if current >= tonumber(ARGV[2]) then return current end
-            redis.call('HSET', KEYS[1], 's:' .. ARGV[1], ARGV[2], 'v:' .. ARGV[1], ARGV[3], 't:' .. ARGV[1], ARGV[4])
-            redis.call('EXPIRE', KEYS[1], ARGV[6])
+            redis.call('HSET', KEYS[1], 'a:' .. ARGV[1], ARGV[2] .. '|' .. ARGV[4] .. '|' .. ARGV[3])
             redis.call('XADD', KEYS[2], '*', 'rid', ARGV[5], 'qid', ARGV[1], 'seq', ARGV[2], 'v', ARGV[3], 't', ARGV[4])
             return 0
             """, Long.class);
 
-    /** Dựng bản nháp chỉ khi chưa có. KEYS: draft. ARGV: ttlSeconds, status, rồi từng cặp field, value. */
+    /**
+     * Dựng bản nháp chỉ khi chưa có. KEYS: draft. ARGV: expireAtMillis, rồi từng cặp field, value. Một lệnh HSET cho
+     * mọi trường.
+     */
     private static final RedisScript<Long> REHYDRATE = RedisScript.of("""
             if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
-            redis.call('HSET', KEYS[1], '_status', ARGV[2])
-            for i = 3, #ARGV, 2 do
-              redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1])
-            end
-            redis.call('EXPIRE', KEYS[1], ARGV[1])
+            redis.call('HSET', KEYS[1], unpack(ARGV, 2))
+            redis.call('PEXPIREAT', KEYS[1], ARGV[1])
             return 1
             """, Long.class);
 
-    /** Khóa bản nháp để nộp. Trả về -1 không có bản nháp, 2 đã nộp, 1 đã khóa. */
+    /** Khóa bản nháp để nộp: từ đây mọi lần lưu câu bị từ chối. Trả về -1 không có bản nháp, 1 đã khóa. */
     private static final RedisScript<Long> FREEZE = RedisScript.of("""
             local status = redis.call('HGET', KEYS[1], '_status')
             if not status then return -1 end
-            if status == 'SUBMITTED' then return 2 end
             redis.call('HSET', KEYS[1], '_status', 'SUBMITTING')
             return 1
             """, Long.class);
@@ -123,30 +131,35 @@ public class AnswerDraft {
     Mono<Long> save(AnswerUpdate update, Instant cutoff) {
         return redis.execute(SAVE, List.of(key(update.responseId()), props.stream()), List.of(
                         update.questionId(), String.valueOf(update.seq()), toJson(update.value()),
-                        String.valueOf(update.at().toEpochMilli()), update.responseId(), ttlSeconds(),
+                        String.valueOf(update.at().toEpochMilli()), update.responseId(),
                         String.valueOf(cutoff.toEpochMilli())))
                 .next();
     }
 
-    /** Dựng bản nháp từ document MongoDB, nếu Redis chưa có. */
+    /**
+     * Dựng bản nháp từ document MongoDB, nếu Redis chưa có. Bài đã nộp thì KHÔNG dựng (không tốn bộ nhớ cho bài đã
+     * xong): người gọi tự xử lý trạng thái SUBMITTED.
+     */
     Mono<Void> rehydrate(SurveyResponse response) {
+        if (response.status() == ResponseStatus.SUBMITTED) {
+            return Mono.empty();
+        }
+        long deadline = response.deadline() == null ? 0 : response.deadline().toEpochMilli();
+        long expireAt = Math.max(deadline, System.currentTimeMillis()) + props.draftKeepAfterDeadline().toMillis();
         List<String> args = new ArrayList<>();
-        args.add(ttlSeconds());
-        args.add(response.status() == ResponseStatus.SUBMITTED ? SUBMITTED : IN_PROGRESS);
+        args.add(String.valueOf(expireAt));
+        args.add("_status");
+        args.add(IN_PROGRESS);
         args.add("_deadline");
-        args.add(String.valueOf(response.deadline() == null ? 0 : response.deadline().toEpochMilli()));
+        args.add(String.valueOf(deadline));
         response.answersOrEmpty().forEach((qid, answer) -> {
-            args.add("s:" + qid);
-            args.add(String.valueOf(answer.seq()));
-            args.add("v:" + qid);
-            args.add(toJson(answer.value()));
-            args.add("t:" + qid);
-            args.add(String.valueOf(answer.at() == null ? 0 : answer.at().toEpochMilli()));
+            args.add("a:" + qid);
+            args.add(pack(answer.seq(), answer.at() == null ? 0 : answer.at().toEpochMilli(), toJson(answer.value())));
         });
         return redis.execute(REHYDRATE, List.of(key(response.id())), args).then();
     }
 
-    /** @return -1 không có bản nháp, 1 đã khóa để nộp, 2 đã nộp từ trước */
+    /** @return -1 không có bản nháp, 1 đã khóa để nộp */
     Mono<Long> freeze(String responseId) {
         return redis.execute(FREEZE, List.of(key(responseId)), List.of()).next();
     }
@@ -155,30 +168,31 @@ public class AnswerDraft {
         return redis.execute(UNFREEZE, List.of(key(responseId)), List.of()).then();
     }
 
-    Mono<Void> markSubmitted(String responseId) {
-        return redis.<String, String>opsForHash().put(key(responseId), STATUS, SUBMITTED).then();
+    /** Nộp xong: bỏ bản nháp, giải phóng bộ nhớ ngay. */
+    Mono<Void> delete(String responseId) {
+        return redis.delete(key(responseId)).then();
     }
 
     /** Mọi câu trả lời đang có trong bản nháp (có thể MongoDB chưa có). */
     Mono<List<AnswerUpdate>> answers(String responseId) {
         return redis.<String, String>opsForHash().entries(key(responseId))
-                .collectMap(Map.Entry::getKey, Map.Entry::getValue)
-                .map(fields -> {
-                    List<AnswerUpdate> updates = new ArrayList<>();
-                    fields.forEach((field, seq) -> {
-                        if (!field.startsWith("s:")) {
-                            return;
-                        }
-                        String qid = field.substring(2);
-                        String value = fields.get("v:" + qid);
-                        String at = fields.get("t:" + qid);
-                        if (value != null && at != null) {
-                            updates.add(new AnswerUpdate(responseId, qid, fromJson(value), Long.parseLong(seq),
-                                    Instant.ofEpochMilli(Long.parseLong(at))));
-                        }
-                    });
-                    return updates;
-                });
+                .filter(field -> field.getKey().startsWith("a:"))
+                .map(field -> unpack(responseId, field.getKey().substring(2), field.getValue()))
+                .collectList();
+    }
+
+    private static String pack(long seq, long atMillis, String valueJson) {
+        return seq + "|" + atMillis + "|" + valueJson;
+    }
+
+    /** Tách "seq|thời điểm|JSON" ở HAI dấu | đầu tiên: phần JSON có thể chứa |. */
+    private AnswerUpdate unpack(String responseId, String questionId, String packed) {
+        String[] parts = packed.split("\\|", 3);
+        if (parts.length != 3) {
+            throw new IllegalArgumentException("Câu trả lời trong bản nháp hỏng: " + packed);
+        }
+        return new AnswerUpdate(responseId, questionId, fromJson(parts[2]), Long.parseLong(parts[0]),
+                Instant.ofEpochMilli(Long.parseLong(parts[1])));
     }
 
     /** Bài làm đọc từ MongoDB, gộp thêm các câu trong bản nháp mới hơn (MongoDB chưa kịp có). */
@@ -201,10 +215,6 @@ public class AnswerDraft {
 
     static String key(String responseId) {
         return "draft:" + responseId;
-    }
-
-    private String ttlSeconds() {
-        return String.valueOf(props.draftTtl().toSeconds());
     }
 
     String toJson(Object value) {

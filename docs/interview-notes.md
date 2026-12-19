@@ -100,13 +100,29 @@ bản nháp, lấy câu có `seq` lớn hơn. Đây là read-your-writes khi ghi
 
 ### 4b. Nộp bài khi câu trả lời còn nằm trong hàng đợi?
 
-Ba bước, thứ tự là quan trọng:
+Bốn bước, thứ tự là quan trọng:
 1. **Khóa** bản nháp (`SUBMITTING`): từ đây mọi lần lưu bị từ chối ngay trên Redis.
-2. **Đẩy hết** câu trong bản nháp xuống MongoDB, không chờ consumer.
-3. Đổi trạng thái `IN_PROGRESS → SUBMITTED` trên MongoDB.
+2. Đọc document MongoDB và bản nháp **một lần**, so trong bộ nhớ với bản sao của client: lấy những câu có `seq` lớn hơn
+   MongoDB. Bình thường consumer đã ghi đủ: không có câu nào.
+3. **Một** `findAndModify`: `$set` các câu còn thiếu + `IN_PROGRESS → SUBMITTED`, điều kiện `IN_PROGRESS` và `seq` của
+   từng câu được ghi. Không khớp (consumer vừa ghi chen vào) thì đọc lại và tính lại.
+4. **Xóa** bản nháp. Lần lưu đến muộn đọc MongoDB, thấy SUBMITTED, bị từ chối; bản nháp không được dựng lại.
 
 Bản ghi của bài này còn trong stream sẽ được consumer ghi sau, nhưng điều kiện `status = IN_PROGRESS` làm chúng khớp 0
-document. Lỗi ở bước nào (thiếu câu bắt buộc, MongoDB lỗi) thì mở khóa.
+document; chúng đã có trong bản nháp nên đã được ghi ở bước 3. Lỗi ở bước nào (thiếu câu bắt buộc, MongoDB lỗi) thì mở
+khóa.
+
+**Khóa trước, xóa sau.** Xóa bản nháp ngay từ đầu thì một lần lưu chen vào sẽ không thấy bản nháp, dựng lại từ MongoDB
+(vẫn IN_PROGRESS), được báo 200, rồi consumer ghi câu đó thì bị chặn vì bài đã nộp: mất câu đã báo lưu.
+
+**Gửi kèm cả danh sách câu trả lời có làm nghẽn lúc hết giờ không?** Không, nếu không biến mỗi câu thành một lệnh ghi.
+Mỗi bài vài KB, 10.000 bài trong 30 giây grace chỉ khoảng 1MB/s. Thứ đắt là lệnh ghi; so trong bộ nhớ thì mỗi lần nộp
+chỉ 1 lần đọc + 1 lần ghi, nhẹ ở ghi, phần còn lại là đọc theo `_id` (rất rẻ). Phía client: hết giờ thì khóa giao diện
+rồi nộp sau một độ trễ ngẫu nhiên vài giây để rải tải trong grace.
+
+**Bản nháp có làm phình Redis không?** Một trường cho mỗi câu (`"seq|thời điểm|giá trị"`), khoảng 3KB cho bài 50 câu;
+hết hạn theo hạn nộp; xóa ngay khi nộp. Bộ nhớ tỉ lệ với số người **đang làm bài**: 100.000 người cùng lúc khoảng
+300MB. Không bật eviction cho dữ liệu này: đây là câu trả lời chưa bền, không phải cache.
 
 ### 4c. Consumer chết giữa chừng?
 
