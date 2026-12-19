@@ -70,32 +70,37 @@ public class SurveyAdminService {
                                     ? new ResponseStatusException(HttpStatus.CONFLICT,
                                             "Khảo sát đã mở thì không sửa được nội dung: hãy tạo khảo sát mới")
                                     : new ResponseStatusException(HttpStatus.NOT_FOUND, "Không có khảo sát " + id)))))
-                    // Bản DRAFT có thể đã nằm trong cache (ai đó mở link trước giờ mở). Vô hại: DRAFT không nhận câu
-                    // trả lời, và hết TTL thì tự nạp lại. Bỏ bản ở instance này để admin xem lại thấy ngay.
+                    // Bản nháp KHÔNG được ghi Redis (chưa phát hành). Nó có thể nằm trong Caffeine (ai đó mở link trước
+                    // giờ mở): vô hại, DRAFT không nhận câu trả lời, hết TTL thì tự nạp lại. Bỏ bản ở instance này để
+                    // admin xem lại thấy ngay.
                     .doOnNext(saved -> cache.evict(id));
         });
     }
 
     /**
-     * Mở khảo sát, nạp sẵn cache và số suất quà, để đợt truy cập đầu tiên không dồn xuống DB. Từ đây nội dung bất biến.
-     * Instance khác thấy trạng thái OPEN sau tối đa TTL của cache {@code surveys}.
+     * Phát hành khảo sát: ghi MongoDB, ghi ngay bản OPEN vào Redis ({@link SurveyCache#publish}), nạp sẵn Caffeine của
+     * instance này và số suất quà, để đợt truy cập đầu tiên không dồn xuống DB. Từ đây nội dung bất biến.
+     * Instance khác thấy trạng thái OPEN sau tối đa TTL của cache {@code surveys} (5 giây), và nạp từ Redis.
      */
     public Mono<Survey> open(String id) {
         return modify(id, statusUpdate(SurveyStatus.OPEN))
                 .flatMap(survey -> cache.warmUp(id).then(rewards.prepare(survey)).thenReturn(survey));
     }
 
-    /** Đóng khảo sát. Instance khác có thể nhận thêm câu trả lời tối đa TTL của cache {@code surveys} sau đó (xem SurveyCache). */
+    /**
+     * Đóng khảo sát: ghi MongoDB rồi ghi bản CLOSED đè lên Redis. Instance khác có thể nhận thêm câu trả lời tối đa TTL
+     * của cache {@code surveys} sau đó (xem SurveyCache).
+     */
     public Mono<Survey> close(String id) {
         return modify(id, statusUpdate(SurveyStatus.CLOSED));
     }
 
-    /** Đổi trạng thái trên MongoDB rồi bỏ bản cache của instance này. */
+    /** Đổi trạng thái trên MongoDB TRƯỚC, rồi ghi bản mới vào Redis và bỏ bản Caffeine của instance này. */
     private Mono<Survey> modify(String id, Update update) {
         return mongo.findAndModify(new Query(where("_id").is(id)), update,
                         FindAndModifyOptions.options().returnNew(true), Survey.class)
                 .switchIfEmpty(Mono.error(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Không có khảo sát " + id)))
-                .doOnNext(survey -> cache.evict(id));
+                .flatMap(survey -> cache.publish(survey).thenReturn(survey));
     }
 
     private static Update statusUpdate(SurveyStatus status) {

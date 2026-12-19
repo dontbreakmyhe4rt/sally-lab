@@ -1,9 +1,12 @@
 package com.sallylab;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sallylab.survey.Survey;
+import com.sallylab.survey.SurveyCache;
 import com.sallylab.survey.SurveyStatus;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.http.MediaType;
 
@@ -11,10 +14,16 @@ import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.data.mongodb.core.query.Criteria.where;
 
-/** Luồng ĐỌC NHIỀU: định nghĩa khảo sát được phục vụ từ cache trong JVM (Caffeine); nội dung bất biến khi đã mở. */
+/**
+ * Luồng ĐỌC NHIỀU: Caffeine → Redis → MongoDB. Nội dung bất biến khi đã mở; bản trên Redis do admin ghi lúc mở/đóng.
+ */
 class SurveyCacheTest extends IntegrationTestBase {
+
+    @Autowired SurveyCache surveyCache;
+    @Autowired ObjectMapper json;
 
     private static final String NEW_CONTENT = """
             {"title": "Tên mới", "questions": [
@@ -89,5 +98,87 @@ class SurveyCacheTest extends IntegrationTestBase {
         // (chống penetration: gọi lại id rác không xuống DB nữa, cho tới khi hết TTL).
         mongo.insert(new Survey(id, "Xuất hiện sau", SurveyStatus.OPEN, 1, List.of(), Instant.now(), null)).block();
         web.get().uri("/surveys/{id}", id).exchange().expectStatus().isNotFound();
+    }
+
+    @Test
+    void openingASurvey_publishesItToRedis_rightAway() {
+        String id = createOpenSurvey("Phát hành");
+
+        JsonNode published = redisCopy(id);
+        assertThat(published.get("status").asText()).isEqualTo("OPEN");
+        assertThat(published.get("title").asText()).isEqualTo("Phát hành");
+        assertThat(redis.getExpire("survey:" + id).block()).isPositive();
+    }
+
+    @Test
+    void whenCaffeineMisses_theSurveyIsReadFromRedis_notMongo() {
+        String id = createOpenSurvey("Đọc từ Redis");
+        // Giả lập instance mới (Caffeine trống) trong lúc MongoDB không có dữ liệu (xóa thẳng trong DB).
+        mongo.remove(new Query(where("_id").is(id)), Survey.class).block();
+        surveyCache.evict(id);
+
+        web.get().uri("/surveys/{id}", id).exchange()
+                .expectStatus().isOk()
+                .expectBody().jsonPath("$.title").isEqualTo("Đọc từ Redis");
+    }
+
+    @Test
+    void whenRedisLosesTheCopy_theSurveyIsReadFromMongo() {
+        String id = createOpenSurvey("Redis mất bản");
+        redis.delete("survey:" + id).block();
+        surveyCache.evict(id);
+
+        web.get().uri("/surveys/{id}", id).exchange()
+                .expectStatus().isOk()
+                .expectBody().jsonPath("$.title").isEqualTo("Redis mất bản");
+        // Đường đọc KHÔNG ghi lại Redis: chỉ admin ghi, để không có cuộc đua ghi đè bản cũ.
+        assertThat(redis.hasKey("survey:" + id).block()).isFalse();
+    }
+
+    @Test
+    void closingASurvey_overwritesTheRedisCopy() {
+        String id = createOpenSurvey("Đóng thì ghi lại");
+        web.post().uri("/admin/surveys/{id}/close", id).exchange().expectStatus().isOk();
+
+        assertThat(redisCopy(id).get("status").asText()).isEqualTo("CLOSED");
+    }
+
+    @Test
+    void anOlderVersion_neverOverwritesANewerCopy() {
+        String id = createOpenSurvey("Thứ tự ghi");
+        web.post().uri("/admin/surveys/{id}/close", id).exchange().expectStatus().isOk();
+        JsonNode closed = redisCopy(id);
+
+        // Lệnh "mở" (version cũ hơn) đến Redis SAU lệnh "đóng": bị bỏ qua.
+        Survey staleOpen = new Survey(id, "Thứ tự ghi", SurveyStatus.OPEN, closed.get("version").asInt() - 1,
+                List.of(), Instant.now(), null);
+        surveyCache.publish(staleOpen).block();
+
+        assertThat(redisCopy(id).get("status").asText()).isEqualTo("CLOSED");
+    }
+
+    @Test
+    void draftSurvey_isNotPublishedToRedis() {
+        JsonNode created = web.post().uri("/admin/surveys").contentType(MediaType.APPLICATION_JSON).bodyValue("""
+                        {"title": "Chưa phát hành", "questions": [
+                          {"id": "q1", "type": "TEXT", "text": "Góp ý", "required": false}
+                        ]}""")
+                .exchange().expectStatus().isCreated()
+                .expectBody(JsonNode.class).returnResult().getResponseBody();
+        String id = created.get("id").asText();
+        web.put().uri("/admin/surveys/{id}", id).contentType(MediaType.APPLICATION_JSON).bodyValue(NEW_CONTENT)
+                .exchange().expectStatus().isOk();
+
+        assertThat(redis.hasKey("survey:" + id).block()).isFalse();
+    }
+
+    private JsonNode redisCopy(String id) {
+        String value = redis.opsForValue().get("survey:" + id).block();
+        assertThat(value).as("bản khảo sát trên Redis").isNotNull();
+        try {
+            return json.readTree(value);
+        } catch (Exception e) {
+            throw new AssertionError(e);
+        }
     }
 }

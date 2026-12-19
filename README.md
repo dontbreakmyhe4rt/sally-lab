@@ -12,9 +12,10 @@ Lab ôn phỏng vấn "hệ thống tải cao", dựng lại phần lõi của m
 
 ```
                  ┌────────────── ĐỌC NHIỀU, CÙNG MỘT KEY ──────────────┐
-GET /surveys/{id} ─► Caffeine (trong JVM, 5s) ─miss─► MongoDB
+GET /surveys/{id} ─► Caffeine (trong JVM, 5s) ─miss─► Redis survey:{id} ─miss─► MongoDB
                      gộp các lần tải cùng key (chống stampede), cache cả "không tồn tại" (chống penetration)
-                     nội dung khảo sát bất biến khi đã mở ─► không cần xóa cache khắp nơi, không cần tầng Redis
+admin mở / đóng ─► ghi MongoDB ─► ghi bản mới vào Redis ngay (chỉ admin ghi, chỉ ghi version mới hơn)
+                     nội dung khảo sát bất biến khi đã mở ─► không cần xóa cache khắp nơi
 
                  ┌────────────── GHI NHIỀU, PHÂN TÁN ──────────────────┐
 PUT .../answers/{qid} ─► Redis (1 script Lua): kiểm tra seq, ghi bản nháp, XADD vào stream ─► trả lời ngay
@@ -34,7 +35,8 @@ mọi request ─► LoadSheddingFilter (quá N request đang xử lý → 503; 
 
 | Bài toán | Vì sao khó | Cách giải trong lab | File |
 |---|---|---|---|
-| Hàng chục nghìn người đọc một form | Mọi request đọc cùng một document; cache hết hạn là dồn xuống DB | Cache trong JVM (Caffeine), gộp tải cùng key, cache kết quả rỗng, nạp sẵn khi mở khảo sát. Không dùng Redis cho cache này: một key trên một node sẽ thành hot key | `survey/SurveyCache` |
+| Hàng chục nghìn người đọc một form | Mọi request đọc cùng một document; cache hết hạn là dồn xuống DB | Cache trong JVM (Caffeine), gộp tải cùng key, cache kết quả rỗng. Redis chỉ được đọc khi Caffeine trượt (vài lần mỗi 5 giây), nên không thành hot key | `survey/SurveyCache` |
+| Instance mới (autoscale, deploy) giữa cao điểm; MongoDB đang bận ghi hoặc tạm lỗi | Mọi instance mới cùng đọc MongoDB | **Ghi bản khảo sát vào Redis ngay lúc phát hành** (và ghi lại lúc đóng). Chỉ admin ghi, script Lua chỉ ghi version mới hơn; đường đọc không ghi Redis nên không có cuộc đua ghi đè | `SurveyCache#publish` |
 | Mỗi nơi tự dựng cache riêng | TTL rải rác trong code, cache không giới hạn làm đầy heap, không biết tỉ lệ trúng | Một bean `LocalCaches` tạo mọi cache theo tên khai báo trong `sally.cache.specs`; bắt buộc `max-size`; tự đăng ký metrics `cache.gets{cache=...}` | `cache/LocalCaches`, `cache/LocalCache` |
 | Sửa form khi đang có cache | Cache lệch DB | **Không cho sửa khi đã mở** (chỉ sửa lúc DRAFT): nội dung bất biến thì cache không bao giờ cũ. Chỉ trạng thái mở/đóng còn đổi, các instance thấy trễ tối đa 5 giây | `SurveyAdminService#update` |
 | Mỗi lần chọn đáp án là một lần ghi | Số lần ghi gấp hàng chục lần số người | Mỗi bài làm một document; lưu một câu = một `$set` một trường, có điều kiện | `response/ResponseService` |
@@ -100,6 +102,11 @@ k6 run -e BASE=http://localhost:8080 -e SURVEY=<surveyId> load/survey-burst.js
 | `SurveyCacheTest.draftSurvey_canBeEdited_andIsFrozenOnceOpened` | Sửa được lúc DRAFT, mở rồi thì khóa |
 | `SurveyCacheTest.closingASurvey_isSeenImmediately_byTheInstanceThatClosedIt` | Đóng khảo sát: instance xử lý thấy ngay |
 | `SurveyCacheTest.unknownSurvey_isCachedAsNotFound_toProtectTheDatabase` | Id rác không xuống DB lần nữa |
+| `SurveyCacheTest.openingASurvey_publishesItToRedis_rightAway` | Mở khảo sát là có ngay bản trên Redis |
+| `SurveyCacheTest.whenCaffeineMisses_theSurveyIsReadFromRedis_notMongo` | Instance mới đọc Redis, không chạm MongoDB |
+| `SurveyCacheTest.whenRedisLosesTheCopy_theSurveyIsReadFromMongo` | Redis mất bản thì đọc MongoDB; đường đọc không ghi lại Redis |
+| `SurveyCacheTest.closingASurvey_overwritesTheRedisCopy` / `anOlderVersion_neverOverwritesANewerCopy` | Đóng thì ghi lại; bản cũ đến muộn không đè bản mới |
+| `SurveyCacheTest.draftSurvey_isNotPublishedToRedis` | Bản nháp không lên Redis |
 | `ResponseFlowTest.autosave_outOfOrderRequests_keepTheLatestAnswer` | Request cũ đến muộn không đè |
 | `ResponseFlowTest.autosave_eachQuestionIsAnIndependentField` | Mỗi câu một trường, chuẩn hóa giá trị |
 | `ResponseFlowTest.autosave_invalidValues_areRejected` | Kiểm tra theo định nghĩa câu hỏi |

@@ -4,8 +4,8 @@
 
 ## 1. Năm ý cần nhớ
 
-1. **Đọc dồn vào một chỗ** (mọi người mở cùng một form) → cache trong JVM (Caffeine), gộp tải cùng key; nội dung
-   bất biến khi đã mở nên không cần xóa cache.
+1. **Đọc dồn vào một chỗ** (mọi người mở cùng một form) → cache trong JVM (Caffeine), gộp tải cùng key; Redis có sẵn
+   bản khảo sát từ lúc phát hành cho instance mới; nội dung bất biến khi đã mở nên không cần xóa cache.
 2. **Ghi nhiều** (mỗi lần chọn đáp án là một lần lưu) → Redis Stream, gom thành `bulkWrite`; mỗi lệnh có điều kiện `seq`
    nên ghi lại hay sai thứ tự đều không sai dữ liệu. (#1)
 3. **Ghi dồn vào một chỗ** (mọi người cùng tăng một bộ đếm) → Redis, chép định kỳ sang MongoDB.
@@ -27,6 +27,7 @@
 
 | Key | Kiểu | Dùng cho |
 |---|---|---|
+| `survey:{id}` | String (JSON) | Bản khảo sát đã phát hành; chỉ admin ghi lúc mở/đóng, đọc khi Caffeine trượt |
 | `stats:{id}` | Hash | `views`, `started`, `answerSaves`, `submitted`, `opt:{qid}:{lựa chọn}` |
 | `uv:{id}` | HyperLogLog | Người xem duy nhất |
 | `stats:dirty` | Set | Khảo sát có số liệu mới, chờ chép |
@@ -40,18 +41,22 @@
 
 ### L1. Mở form (đọc nhiều)
 
-`SurveyController#get` → `SurveyCache#get` → cache `surveys` của bean chung `LocalCaches` (Caffeine) → MongoDB. Sau đó `StatsCounter#viewed` tăng `views` và thêm
-userId vào HyperLogLog. Lỗi Redis ở bước đếm chỉ được log.
+`SurveyController#get` → `SurveyCache#get` → cache `surveys` của bean chung `LocalCaches` (Caffeine) → trượt thì Redis
+`survey:{id}` → không có thì MongoDB (không ghi lại Redis). Sau đó `StatsCounter#viewed` tăng `views` và thêm userId vào
+HyperLogLog. Lỗi Redis ở bước đếm chỉ được log.
 
 Test: `SurveyCacheTest`.
 
 ### L2. Sửa, mở, đóng khảo sát
 
 `SurveyAdminService#update`: `findAndModify` với điều kiện `status = DRAFT`; đã mở thì 409. Nội dung bất biến khi đã mở,
-nên cache không bao giờ giữ nội dung cũ. `open` / `close` đổi trạng thái rồi `SurveyCache#evict` bỏ bản cache của
-instance này; instance khác thấy sau tối đa 5 giây (TTL). `open` nạp sẵn cache và số suất quà.
+nên cache không bao giờ giữ nội dung cũ. `open` / `close`: ghi MongoDB → `SurveyCache#publish` ghi bản mới vào Redis
+bằng script `PUBLISH_IF_NEWER` (chỉ ghi khi version lớn hơn bản đang có) → bỏ bản Caffeine của instance này. Instance
+khác thấy sau tối đa 5 giây (TTL Caffeine) và nạp từ Redis. `open` nạp sẵn Caffeine và số suất quà. Bản nháp không lên
+Redis.
 
-Test: `openSurvey_cannotBeEdited_...`, `draftSurvey_canBeEdited_...`, `closingASurvey_...`.
+Test: `openSurvey_cannotBeEdited_...`, `draftSurvey_canBeEdited_...`, `closingASurvey_...`, `openingASurvey_publishes...`,
+`whenCaffeineMisses_...`, `whenRedisLosesTheCopy_...`, `anOlderVersion_...`.
 
 ### L3. Làm bài (ghi nhiều): chế độ `buffered` (mặc định)
 
@@ -140,6 +145,8 @@ Test: `RateLimitTest`.
 | `ResponseService#submit`: bỏ nhánh `status == SUBMITTED` và bỏ điều kiện `IN_PROGRESS` | `submit_twice_...` (đếm 2) |
 | `LocalCache#get`: bỏ `defaultIfEmpty` (không cache "không có") | `LocalCachesTest.emptyResult_isCachedToo`, `unknownSurvey_isCachedAsNotFound_...` |
 | `LocalCache#get`: bỏ `cache.get(key, ...)`, gọi thẳng loader | `LocalCachesTest.concurrentMisses_...` (100 lần tải thay vì 1) |
+| Script `PUBLISH_IF_NEWER`: bỏ phần so version, luôn `SET` | `anOlderVersion_neverOverwritesANewerCopy` (bản OPEN cũ đè bản CLOSED) |
+| `SurveyCache#loadFromRedisOrMongo`: đọc MongoDB xong ghi lại Redis | `whenRedisLosesTheCopy_...` đỏ. Vì sao còn sai hơn thế? (đọc bản OPEN, admin đóng, rồi bản OPEN cũ đè lên Redis tới hết TTL 30 ngày) |
 | `SurveyAdminService#update`: bỏ điều kiện `status = DRAFT` | `openSurvey_cannotBeEdited_...`, `draftSurvey_canBeEdited_...` |
 | `SurveyAdminService#modify`: bỏ `cache.evict` | `closingASurvey_...` (vẫn nhận câu trả lời sau khi đóng, tới khi hết TTL) |
 | `SurveyAdminService#open`: bỏ `cache.warmUp` | `openSurvey_isServedFromCache_...` (khảo sát chưa nằm sẵn trong cache, xóa khỏi DB là 404) |

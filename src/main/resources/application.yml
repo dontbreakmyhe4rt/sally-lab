@@ -34,6 +34,9 @@ sally:
       reward-sold-out:
         ttl: 10s
         max-size: 10000
+    # Bản khảo sát ghi vào Redis ngay lúc mở (và ghi lại lúc đóng), đọc khi Caffeine trượt. Nội dung bất biến nên TTL dài
+    # được; hết hạn hay mất key thì đọc MongoDB. Đặt dài hơn thời gian một đợt khảo sát.
+    survey-redis-ttl: 30d
   stats:
     # Bộ đếm sống trên Redis; định kỳ chép tổng sang MongoDB để báo cáo và để không mất khi Redis mất dữ liệu.
     flush-interval-ms: 5000

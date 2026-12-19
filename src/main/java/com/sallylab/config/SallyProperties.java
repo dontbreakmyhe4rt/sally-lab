@@ -9,8 +9,11 @@ import java.util.Map;
 @ConfigurationProperties(prefix = "sally")
 public record SallyProperties(Cache cache, Stats stats, Autosave autosave, Protection protection) {
 
-    /** Mọi cache trong JVM của ứng dụng, theo tên. Xem {@code LocalCaches}. */
-    public record Cache(Map<String, Spec> specs) {
+    /**
+     * @param specs          mọi cache trong JVM của ứng dụng, theo tên. Xem {@code LocalCaches}.
+     * @param surveyRedisTtl bản khảo sát ghi vào Redis lúc mở/đóng sống bao lâu. Xem {@code SurveyCache}.
+     */
+    public record Cache(Map<String, Spec> specs, Duration surveyRedisTtl) {
 
         public record Spec(Duration ttl, long maxSize) {
         }

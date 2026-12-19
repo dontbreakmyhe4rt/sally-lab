@@ -20,7 +20,7 @@ Tự trả lời to trước, rồi mới đọc gợi ý. Con số trong lab l�
 - Mỗi người: 1 lần mở form + 1 lần bắt đầu + 20 câu + 1 lần nộp ≈ **23 request**, trong đó **21 là ghi**.
 - Đỉnh: 125–250 người/giây × 23 ≈ **3.000–6.000 request/giây**, phần lớn là ghi câu trả lời.
 
-## 2. Cache định nghĩa khảo sát: vì sao chỉ Caffeine, không Redis, không 2 tầng?
+## 2. Cache định nghĩa khảo sát: Caffeine trước, Redis sau, và vì sao Redis không thành hot key?
 
 Dữ liệu **nhỏ, đọc cực nhiều, ai đọc cũng như nhau, và bất biến khi đã mở**: đúng hình mẫu của cache trong JVM.
 
@@ -28,9 +28,15 @@ Dữ liệu **nhỏ, đọc cực nhiều, ai đọc cũng như nhau, và bất 
   Một key nằm trên một node, thêm node không chia được tải. 25.000 lần/giây × 4KB ≈ 100MB/s (~800Mbps) ra từ một node,
   sát trần card mạng 1Gbps; lại tranh tài nguyên với stream và bản nháp của đường ghi. Các cách chữa hot key (đọc
   replica, nhân bản key, client-side caching) rốt cuộc đều là giữ một bản trong JVM.
-- **Vì sao không cần thêm tầng Redis sau Caffeine:** mỗi instance đọc MongoDB tối đa một lần mỗi 5 giây cho mỗi khảo
-  sát. 20 instance là 4 lần đọc/giây, **không phụ thuộc TPS**. Tầng Redis chỉ đáng khi có hàng trăm instance hoặc dựng
-  giá trị cache tốn kém; đọc một document theo `_id` thì không.
+- **Vì sao vẫn có Redis sau Caffeine, và ghi sẵn ngay lúc phát hành:** khảo sát do người dùng soạn rồi phát hành, nên
+  lúc phát hành là lúc biết chắc dữ liệu cuối cùng. Ghi vào Redis ngay lúc đó (write-through khi publish):
+  - instance mới (autoscale đúng cao điểm, deploy lại) nạp từ Redis, không dồn vào MongoDB đang bận ghi;
+  - MongoDB tạm lỗi thì instance mới vẫn có định nghĩa khảo sát để phục vụ.
+  Redis chỉ được đọc khi Caffeine trượt: mỗi instance vài lần mỗi 5 giây, nên **không thành hot key**.
+- **Chỉ admin ghi Redis, đường đọc không ghi.** Nếu đường đọc ghi lại bản vừa đọc từ MongoDB: request A đọc bản OPEN,
+  admin đóng và ghi bản CLOSED, rồi A ghi đè bản OPEN cũ lên, Redis giữ bản sai tới hết TTL. Một bên ghi thì hết đua.
+  Thêm nữa, script Lua chỉ ghi khi `version` mới hơn bản đang có, nên lệnh mở và đóng sát nhau đến Redis sai thứ tự
+  cũng không sao. Redis mất key thì đọc MongoDB, chậm hơn chứ không sai.
 - **Phần khó của cache là xóa, không phải số tầng.** Thay vì Pub/Sub và xóa hai lần, tôi loại bỏ vấn đề: nội dung chỉ sửa
   được lúc DRAFT, đã mở thì 409 (muốn đổi thì tạo khảo sát mới). Cũng đúng nghiệp vụ: đổi câu hỏi khi đã có người trả
   lời làm lệch kết quả.
@@ -38,8 +44,9 @@ Dữ liệu **nhỏ, đọc cực nhiều, ai đọc cũng như nhau, và bất 
   5 giây. Một bản cache mang trạng thái OPEN luôn có nội dung đúng, nên điều tệ nhất là nhận thêm câu trả lời vài giây
   sau khi đóng. Cần đóng đúng từng mili giây thì lưu hạn chót `closesAt` (bất biến) để mỗi instance tự so đồng hồ.
 
-> "Tôi từng làm 2 tầng, đo lại thì tầng Redis không đem lại gì: DB chỉ nhận vài lần đọc mỗi giây. Phần khó thật là xóa
-> cache, và tôi bỏ được nó bằng cách cho dữ liệu bất biến. Cache dễ nhất là cache của dữ liệu không bao giờ đổi."
+> "Dữ liệu bất biến nên tôi ghi vào Redis ngay lúc phát hành, không cần cơ chế xóa cache. Chỉ admin ghi, và chỉ ghi
+> version mới hơn. Hot path dừng ở cache trong JVM, Redis chỉ đỡ instance mới và lúc MongoDB gặp sự cố. Phần khó của cache
+> là xóa, và tôi bỏ được nó bằng cách cho dữ liệu bất biến."
 
 **Tổ chức trong code:** mọi cache trong JVM đi qua MỘT bean `LocalCaches`: khai báo theo tên trong `sally.cache.specs`
 (TTL, `max-size` bắt buộc), tự có metrics `cache.gets{cache=surveys, result=hit|miss}`, gộp tải và cache kết quả rỗng
@@ -191,7 +198,7 @@ Người dùng chọn A rồi đổi sang B, nhưng request B tới trước. Kh
 
 | Chức năng | Hành vi |
 |---|---|
-| Đọc form | Không ảnh hưởng: cache nằm trong JVM, không dùng Redis |
+| Đọc form | Caffeine vẫn phục vụ; khi trượt thì đọc Redis lỗi và chuyển sang MongoDB (gộp tải nên không dồn). Mở/đóng khảo sát vẫn chạy, chỉ không ghi được bản Redis |
 | Lưu câu trả lời | Chế độ buffered tự chuyển sang ghi thẳng MongoDB (chậm hơn, vẫn đúng); nộp bài tạm lỗi |
 | Nhận quà | Báo lỗi, người dùng bấm lại sau; không bao giờ phát thừa |
 | Rate limit | Cho qua (fail-open); lớp load shedding vẫn bảo vệ instance |
