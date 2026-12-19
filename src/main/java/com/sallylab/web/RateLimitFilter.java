@@ -1,6 +1,5 @@
 package com.sallylab.web;
 
-import com.sallylab.config.SallyProperties;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.Ordered;
@@ -63,11 +62,11 @@ public class RateLimitFilter implements WebFilter, Ordered {
             """, Long.class);
 
     private final ReactiveStringRedisTemplate redis;
-    private final SallyProperties.Protection.RateLimit props;
+    private final ProtectionProperties.RateLimit props;
 
-    public RateLimitFilter(ReactiveStringRedisTemplate redis, SallyProperties props) {
+    public RateLimitFilter(ReactiveStringRedisTemplate redis, ProtectionProperties props) {
         this.redis = redis;
-        this.props = props.protection().rateLimit();
+        this.props = props.rateLimit();
     }
 
     @Override

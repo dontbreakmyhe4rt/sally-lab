@@ -1,7 +1,7 @@
 package com.sallylab;
 
-import com.sallylab.config.SallyProperties;
 import com.sallylab.web.LoadSheddingFilter;
+import com.sallylab.web.ProtectionProperties;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpStatus;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
@@ -68,8 +68,7 @@ class LoadSheddingFilterTest {
     }
 
     private static LoadSheddingFilter filter(int maxInFlight, Duration timeout) {
-        return new LoadSheddingFilter(new SallyProperties(null, null, null, null,
-                new SallyProperties.Protection(maxInFlight, timeout, null)));
+        return new LoadSheddingFilter(new ProtectionProperties(maxInFlight, timeout, null));
     }
 
     private static MockServerWebExchange exchange(String path) {

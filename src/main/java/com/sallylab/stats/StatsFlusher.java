@@ -1,6 +1,5 @@
 package com.sallylab.stats;
 
-import com.sallylab.config.SallyProperties;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.mongodb.core.ReactiveMongoTemplate;
@@ -44,9 +43,9 @@ public class StatsFlusher {
     private final ReactiveStringRedisTemplate redis;
     private final ReactiveHashOperations<String, String, String> hash;
     private final ReactiveMongoTemplate mongo;
-    private final SallyProperties props;
+    private final StatsProperties props;
 
-    public StatsFlusher(ReactiveStringRedisTemplate redis, ReactiveMongoTemplate mongo, SallyProperties props) {
+    public StatsFlusher(ReactiveStringRedisTemplate redis, ReactiveMongoTemplate mongo, StatsProperties props) {
         this.redis = redis;
         this.hash = redis.opsForHash();
         this.mongo = mongo;
@@ -60,7 +59,7 @@ public class StatsFlusher {
     @Scheduled(fixedDelayString = "${sally.stats.flush-interval-ms}",
                initialDelayString = "${sally.stats.flush-interval-ms}")
     public Mono<Void> flush() {
-        return redis.opsForSet().pop(StatsKeys.DIRTY, props.stats().flushBatchSize())
+        return redis.opsForSet().pop(StatsKeys.DIRTY, props.flushBatchSize())
                 .flatMap(this::flushOne, 8)
                 .then()
                 .onErrorResume(e -> {

@@ -1,6 +1,5 @@
 package com.sallylab.response;
 
-import com.sallylab.config.SallyProperties;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -69,18 +68,18 @@ public class AnswerStreamConsumer {
     private final ReactiveStreamOperations<String, String, String> streams;
     private final AnswerWrites writes;
     private final AnswerDraft draft;
-    private final SallyProperties.Autosave props;
+    private final AutosaveProperties props;
     /** Tên consumer: mỗi instance một tên. Instance khởi động lại có tên mới, bản ghi dở của tên cũ được reclaim. */
     private final String consumerName = "consumer-" + UUID.randomUUID().toString().substring(0, 8);
     private Disposable loop;
 
     public AnswerStreamConsumer(ReactiveStringRedisTemplate redis, AnswerWrites writes, AnswerDraft draft,
-                                SallyProperties props) {
+                                AutosaveProperties props) {
         this.redis = redis;
         this.streams = redis.opsForStream();
         this.writes = writes;
         this.draft = draft;
-        this.props = props.autosave();
+        this.props = props;
     }
 
     @EventListener(ApplicationReadyEvent.class)

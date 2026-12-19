@@ -1,6 +1,6 @@
 # Hướng dẫn đọc sally-lab (khoảng 2,5 giờ)
 
-38 file Java chính, 10 file test. Đọc theo thứ tự dưới đây; mỗi file có chú thích giải thích "vì sao" ngay trong code.
+42 file Java chính, 10 file test. Đọc theo thứ tự dưới đây; mỗi file có chú thích giải thích "vì sao" ngay trong code.
 
 ## 1. Năm ý cần nhớ
 
@@ -111,7 +111,7 @@ Test: `RateLimitTest`.
 
 | # | File | Tập trung vào |
 |---|---|---|
-| 1 | `application.yml` | Ý nghĩa từng TTL |
+| 1 | `application.yml` và các `*Properties` | Ý nghĩa từng TTL; mỗi tính năng một lớp properties trong package của nó (`SurveyCacheProperties`, `AutosaveProperties`, `StatsProperties`, `RewardProperties`, `ProtectionProperties`) |
 | 2 | `survey/Survey`, `Question` | Vì sao một document cho cả form |
 | 3 | `cache/LocalCache`, `survey/SurveyCache` | Gộp tải, cache kết quả rỗng, `suppressCancel`; Caffeine → Redis → MongoDB, chỉ admin ghi Redis |
 | 4 | `survey/SurveyAdminService` | Chỉ sửa lúc DRAFT: bất biến thay cho xóa cache |

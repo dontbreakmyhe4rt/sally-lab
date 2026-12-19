@@ -1,0 +1,16 @@
+package com.sallylab.survey;
+
+import org.springframework.boot.context.properties.ConfigurationProperties;
+
+import java.time.Duration;
+
+/**
+ * Cache định nghĩa khảo sát ({@code sally.cache}). Xem {@link SurveyCache}.
+ *
+ * @param surveyTtl      Caffeine: các instance thấy việc mở/đóng trễ tối đa chừng này
+ * @param surveyMaxSize  Caffeine: số khảo sát tối đa giữ trong mỗi instance
+ * @param surveyRedisTtl bản khảo sát ghi vào Redis lúc mở/đóng sống bao lâu
+ */
+@ConfigurationProperties(prefix = "sally.cache")
+public record SurveyCacheProperties(Duration surveyTtl, long surveyMaxSize, Duration surveyRedisTtl) {
+}

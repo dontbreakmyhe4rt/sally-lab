@@ -2,7 +2,6 @@ package com.sallylab.response;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.sallylab.config.SallyProperties;
 import org.springframework.data.redis.core.ReactiveStringRedisTemplate;
 import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.stereotype.Component;
@@ -98,12 +97,12 @@ public class AnswerDraft {
 
     private final ReactiveStringRedisTemplate redis;
     private final ObjectMapper json;
-    private final SallyProperties.Autosave props;
+    private final AutosaveProperties props;
 
-    public AnswerDraft(ReactiveStringRedisTemplate redis, ObjectMapper json, SallyProperties props) {
+    public AnswerDraft(ReactiveStringRedisTemplate redis, ObjectMapper json, AutosaveProperties props) {
         this.redis = redis;
         this.json = json;
-        this.props = props.autosave();
+        this.props = props;
     }
 
     /** @return {@link #SAVED}, {@link #NO_DRAFT}, {@link #LOCKED}, hoặc số dương là seq đang lưu (request cũ) */

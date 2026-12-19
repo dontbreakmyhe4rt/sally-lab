@@ -3,7 +3,6 @@ package com.sallylab.survey;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sallylab.cache.LocalCache;
-import com.sallylab.config.SallyProperties;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -90,12 +89,12 @@ public class SurveyCache {
     private final LocalCache<String, Survey> local;
 
     public SurveyCache(ReactiveMongoTemplate mongo, ReactiveStringRedisTemplate redis, ObjectMapper json,
-                       SallyProperties props, ObjectProvider<MeterRegistry> registry) {
+                       SurveyCacheProperties props, ObjectProvider<MeterRegistry> registry) {
         this.mongo = mongo;
         this.redis = redis;
         this.json = json;
-        this.redisTtl = props.cache().surveyRedisTtl();
-        this.local = LocalCache.of(CACHE, props.cache().surveyTtl(), props.cache().surveyMaxSize(),
+        this.redisTtl = props.surveyRedisTtl();
+        this.local = LocalCache.of(CACHE, props.surveyTtl(), props.surveyMaxSize(),
                 registry.getIfAvailable());
     }
 

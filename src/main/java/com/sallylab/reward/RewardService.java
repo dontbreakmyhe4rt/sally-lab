@@ -2,7 +2,6 @@ package com.sallylab.reward;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
-import com.sallylab.config.SallyProperties;
 import com.sallylab.response.ResponseStatus;
 import com.sallylab.response.SurveyResponse;
 import com.sallylab.survey.Survey;
@@ -96,13 +95,13 @@ public class RewardService {
     private final Cache<String, Boolean> soldOut;
 
     public RewardService(ReactiveStringRedisTemplate redis, ReactiveMongoTemplate mongo, SurveyCache surveys,
-                         SallyProperties props) {
+                         RewardProperties props) {
         this.redis = redis;
         this.mongo = mongo;
         this.surveys = surveys;
         // Hết hạn sau một lúc: suất được trả lại (ghi MongoDB lỗi) thì vẫn có người nhận được.
         this.soldOut = Caffeine.newBuilder()
-                .expireAfterWrite(props.reward().soldOutTtl())
+                .expireAfterWrite(props.soldOutTtl())
                 .maximumSize(10_000)
                 .build();
     }

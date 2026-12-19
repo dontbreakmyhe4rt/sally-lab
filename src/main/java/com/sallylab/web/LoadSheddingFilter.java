@@ -1,6 +1,5 @@
 package com.sallylab.web;
 
-import com.sallylab.config.SallyProperties;
 import org.springframework.core.Ordered;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -37,9 +36,9 @@ public class LoadSheddingFilter implements WebFilter, Ordered {
     private final int maxInFlight;
     private final Duration requestTimeout;
 
-    public LoadSheddingFilter(SallyProperties props) {
-        this.maxInFlight = props.protection().maxInFlight();
-        this.requestTimeout = props.protection().requestTimeout();
+    public LoadSheddingFilter(ProtectionProperties props) {
+        this.maxInFlight = props.maxInFlight();
+        this.requestTimeout = props.requestTimeout();
     }
 
     @Override

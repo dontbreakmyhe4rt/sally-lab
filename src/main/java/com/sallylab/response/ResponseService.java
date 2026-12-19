@@ -1,6 +1,5 @@
 package com.sallylab.response;
 
-import com.sallylab.config.SallyProperties;
 import com.sallylab.stats.StatsCounter;
 import com.sallylab.survey.Question;
 import com.sallylab.survey.Survey;
@@ -56,13 +55,13 @@ public class ResponseService {
     private final boolean buffered;
 
     public ResponseService(ReactiveMongoTemplate mongo, SurveyCache surveys, StatsCounter counter, AnswerWrites writes,
-                           AnswerDraft draft, SallyProperties props) {
+                           AnswerDraft draft, AutosaveProperties props) {
         this.mongo = mongo;
         this.surveys = surveys;
         this.counter = counter;
         this.writes = writes;
         this.draft = draft;
-        this.buffered = props.autosave().buffered();
+        this.buffered = props.buffered();
     }
 
     /**
