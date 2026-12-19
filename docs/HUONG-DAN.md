@@ -2,7 +2,7 @@
 
 31 file Java chính, 8 file test. Đọc theo thứ tự dưới đây; mỗi file có chú thích giải thích "vì sao" ngay trong code.
 
-Branch `main` chỉ có phần đọc, ghi và chống quá tải. Bộ đếm/thống kê và suất quà nằm ở branch `full-features`.
+Sơ đồ từng luồng: [`DIAGRAMS.md`](DIAGRAMS.md). Branch `main` chỉ có phần đọc, ghi và chống quá tải. Bộ đếm/thống kê và suất quà nằm ở branch `full-features`.
 
 ## 1. Bốn ý cần nhớ
 

@@ -14,6 +14,9 @@ Lab ôn phỏng vấn "hệ thống tải cao", dựng lại phần lõi của m
 
 ## Các bài toán và cách giải
 
+Sơ đồ chi tiết từng luồng (đọc form, mở/đóng, lưu câu, consumer, nộp bài, hết giờ, lớp bảo vệ):
+[`docs/DIAGRAMS.md`](docs/DIAGRAMS.md).
+
 ```
                  ┌────────────── ĐỌC NHIỀU, CÙNG MỘT KEY ──────────────┐
 GET /surveys/{id} ─► Caffeine (trong JVM, 5s) ─miss─► Redis survey:{id} ─miss─► MongoDB
