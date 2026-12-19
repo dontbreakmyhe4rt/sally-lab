@@ -8,8 +8,7 @@ import java.time.Duration;
 @ConfigurationProperties(prefix = "sally")
 public record SallyProperties(Cache cache, Stats stats, Autosave autosave, Reward reward, Protection protection) {
 
-    public record Cache(Duration localTtl, long localMaxSize, Duration redisTtl, Duration notFoundTtl,
-                        Duration secondDeleteDelay) {
+    public record Cache(Duration ttl, long maxSize) {
     }
 
     /** flushIntervalMs chỉ được đọc trong {@code @Scheduled} của StatsFlusher. */

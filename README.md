@@ -12,9 +12,9 @@ Lab ôn phỏng vấn "hệ thống tải cao", dựng lại phần lõi của m
 
 ```
                  ┌────────────── ĐỌC NHIỀU, CÙNG MỘT KEY ──────────────┐
-GET /surveys/{id} ─► Caffeine (JVM, 5s) ─miss─► Redis (10 phút ± 10%) ─miss─► MongoDB
-                     gộp các lần tải cùng key        cache cả "không tồn tại"
-                     (chống stampede)                (chống penetration)
+GET /surveys/{id} ─► Caffeine (trong JVM, 5s) ─miss─► MongoDB
+                     gộp các lần tải cùng key (chống stampede), cache cả "không tồn tại" (chống penetration)
+                     nội dung khảo sát bất biến khi đã mở ─► không cần xóa cache khắp nơi, không cần tầng Redis
 
                  ┌────────────── GHI NHIỀU, PHÂN TÁN ──────────────────┐
 PUT .../answers/{qid} ─► Redis (1 script Lua): kiểm tra seq, ghi bản nháp, XADD vào stream ─► trả lời ngay
@@ -34,8 +34,8 @@ mọi request ─► LoadSheddingFilter (quá N request đang xử lý → 503; 
 
 | Bài toán | Vì sao khó | Cách giải trong lab | File |
 |---|---|---|---|
-| Hàng chục nghìn người đọc một form | Mọi request đọc cùng một document; cache hết hạn là dồn xuống DB | Cache 2 tầng, gộp tải cùng key, TTL lệch ngẫu nhiên, cache kết quả rỗng, nạp sẵn khi mở khảo sát | `survey/SurveyCache` |
-| Sửa form khi đang có cache | Cache lệch DB | Sửa DB trước rồi **xóa** cache (2 lần, cách nhau 1 giây) + Pub/Sub xóa tầng 1 ở mọi instance | `SurveyCache#invalidate` |
+| Hàng chục nghìn người đọc một form | Mọi request đọc cùng một document; cache hết hạn là dồn xuống DB | Cache trong JVM (Caffeine), gộp tải cùng key, cache kết quả rỗng, nạp sẵn khi mở khảo sát. Không dùng Redis cho cache này: một key trên một node sẽ thành hot key | `survey/SurveyCache` |
+| Sửa form khi đang có cache | Cache lệch DB | **Không cho sửa khi đã mở** (chỉ sửa lúc DRAFT): nội dung bất biến thì cache không bao giờ cũ. Chỉ trạng thái mở/đóng còn đổi, các instance thấy trễ tối đa 5 giây | `SurveyAdminService#update` |
 | Mỗi lần chọn đáp án là một lần ghi | Số lần ghi gấp hàng chục lần số người | Mỗi bài làm một document; lưu một câu = một `$set` một trường, có điều kiện | `response/ResponseService` |
 | Request đến sai thứ tự | Đáp án cũ đè đáp án mới | `seq` do client tăng dần; chỉ ghi khi seq mới lớn hơn | `ResponseService#saveAnswer` |
 | Bấm "bắt đầu", "nộp" nhiều lần | Trùng bài làm, đếm trùng | `_id = surveyId:userId`; nộp bằng update có điều kiện `IN_PROGRESS → SUBMITTED` | `ResponseService` |
@@ -75,7 +75,7 @@ k6 run -e BASE=http://localhost:8080 -e SURVEY=<surveyId> load/survey-burst.js
 | Method | Đường dẫn | Ghi chú |
 |---|---|---|
 | POST | `/admin/surveys` | Tạo khảo sát (DRAFT) |
-| PUT | `/admin/surveys/{id}` | Sửa, xóa cache |
+| PUT | `/admin/surveys/{id}` | Sửa, chỉ khi còn DRAFT (đã mở: 409) |
 | POST | `/admin/surveys/{id}/open` · `/close` | Mở (nạp sẵn cache) · đóng |
 | POST | `/admin/surveys/{id}/stats/rebuild` | Tính lại bộ đếm từ dữ liệu gốc |
 | GET | `/surveys/{id}` | Mở form: đọc qua cache, đếm lượt xem |
@@ -92,7 +92,9 @@ k6 run -e BASE=http://localhost:8080 -e SURVEY=<surveyId> load/survey-burst.js
 | Test | Chứng minh |
 |---|---|
 | `SurveyCacheTest.openSurvey_isServedFromCache_evenAfterItIsGoneFromTheDatabase` | Đọc form không chạm DB |
-| `SurveyCacheTest.updatingSurvey_invalidatesBothCacheLayers_immediately` | Sửa xong đọc thấy ngay bản mới |
+| `SurveyCacheTest.openSurvey_cannotBeEdited_soCachedCopiesAreNeverStale` | Đã mở thì không sửa được: cache không bao giờ cũ |
+| `SurveyCacheTest.draftSurvey_canBeEdited_andIsFrozenOnceOpened` | Sửa được lúc DRAFT, mở rồi thì khóa |
+| `SurveyCacheTest.closingASurvey_isSeenImmediately_byTheInstanceThatClosedIt` | Đóng khảo sát: instance xử lý thấy ngay |
 | `SurveyCacheTest.unknownSurvey_isCachedAsNotFound_toProtectTheDatabase` | Id rác không xuống DB lần nữa |
 | `ResponseFlowTest.autosave_outOfOrderRequests_keepTheLatestAnswer` | Request cũ đến muộn không đè |
 | `ResponseFlowTest.autosave_eachQuestionIsAnIndependentField` | Mỗi câu một trường, chuẩn hóa giá trị |

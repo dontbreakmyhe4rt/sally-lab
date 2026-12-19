@@ -22,15 +22,11 @@ spring:
 
 sally:
   cache:
-    # Tầng 1 (Caffeine, trong JVM): ngắn, vì mỗi instance giữ bản riêng và có thể lệch nhau tối đa chừng này.
-    local-ttl: 5s
-    local-max-size: 10000
-    # Tầng 2 (Redis, dùng chung): dài hơn, cộng thêm độ lệch ngẫu nhiên tới 10% để các key không hết hạn cùng lúc.
-    redis-ttl: 10m
-    # Survey không tồn tại cũng được cache (chống penetration), nhưng ngắn.
-    not-found-ttl: 30s
-    # Xóa cache lần 2 sau khi sửa survey, để dọn bản cũ do một request đọc chậm ghi lại (delayed double delete).
-    second-delete-delay: 1s
+    # Caffeine trong JVM, cho định nghĩa khảo sát (bất biến khi đã mở). TTL chỉ quyết định các instance thấy việc
+    # mở/đóng khảo sát trễ tối đa bao lâu, và bao lâu mỗi instance đọc lại MongoDB một lần cho mỗi khảo sát.
+    # Id không tồn tại cũng được cache với cùng TTL (chống penetration).
+    ttl: 5s
+    max-size: 10000
   stats:
     # Bộ đếm sống trên Redis; định kỳ chép tổng sang MongoDB để báo cáo và để không mất khi Redis mất dữ liệu.
     flush-interval-ms: 5000

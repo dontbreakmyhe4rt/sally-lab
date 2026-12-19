@@ -20,7 +20,7 @@ import reactor.core.publisher.Mono;
  * API khảo sát.
  * <ul>
  *   <li>{@code /surveys/**}: người làm khảo sát. Luồng NÓNG: đọc qua cache, đếm lượt xem trên Redis.</li>
- *   <li>{@code /admin/surveys/**}: người tạo khảo sát. Luồng ít, đi thẳng DB rồi xóa cache.</li>
+ *   <li>{@code /admin/surveys/**}: người tạo khảo sát. Luồng ít, đi thẳng DB. Nội dung chỉ sửa được lúc DRAFT.</li>
  * </ul>
  * Lab không làm xác thực: người dùng được nhận diện bằng header {@code X-User-Id}.
  */

@@ -4,7 +4,8 @@
 
 ## 1. Năm ý cần nhớ
 
-1. **Đọc dồn vào một chỗ** (mọi người mở cùng một form) → cache 2 tầng, gộp tải cùng key.
+1. **Đọc dồn vào một chỗ** (mọi người mở cùng một form) → cache trong JVM (Caffeine), gộp tải cùng key; nội dung
+   bất biến khi đã mở nên không cần xóa cache.
 2. **Ghi nhiều** (mỗi lần chọn đáp án là một lần lưu) → Redis Stream, gom thành `bulkWrite`; mỗi lệnh có điều kiện `seq`
    nên ghi lại hay sai thứ tự đều không sai dữ liệu. (#1)
 3. **Ghi dồn vào một chỗ** (mọi người cùng tăng một bộ đếm) → Redis, chép định kỳ sang MongoDB.
@@ -17,7 +18,7 @@
 
 | Collection | Một document là | Ghi chú |
 |---|---|---|
-| `surveys` | một khảo sát, câu hỏi nhúng bên trong | Đọc qua cache, sửa rất ít |
+| `surveys` | một khảo sát, câu hỏi nhúng bên trong | Đọc qua cache; chỉ sửa được lúc DRAFT |
 | `responses` | một bài làm, `_id = surveyId:userId` | `answers.{qid} = {value, seq, at}`; index `{surveyId, status}` |
 | `survey_stats` | ảnh chụp bộ đếm của một khảo sát | Do StatsFlusher ghi bằng `$max` |
 | `reward_winners` | một người đã nhận quà, `_id = surveyId:userId` | Nguồn sự thật cho số suất đã phát |
@@ -26,11 +27,9 @@
 
 | Key | Kiểu | Dùng cho |
 |---|---|---|
-| `survey:{id}` | String (JSON) | Cache tầng 2; giá trị `__NOT_FOUND__` cho id không tồn tại |
 | `stats:{id}` | Hash | `views`, `started`, `answerSaves`, `submitted`, `opt:{qid}:{lựa chọn}` |
 | `uv:{id}` | HyperLogLog | Người xem duy nhất |
 | `stats:dirty` | Set | Khảo sát có số liệu mới, chờ chép |
-| kênh `survey-invalidated` | Pub/Sub | Báo mọi instance xóa cache tầng 1 |
 | `draft:{surveyId:userId}` | Hash | Bản nháp bài làm: `_status`, `s:{qid}` seq, `v:{qid}` giá trị, `t:{qid}` thời điểm |
 | `answers:stream` | Stream + group `answer-writers` | Câu trả lời chờ ghi MongoDB |
 | `answers:dead` | Stream | Bản ghi hỏng hoặc lỗi quá 10 lần |
@@ -41,17 +40,18 @@
 
 ### L1. Mở form (đọc nhiều)
 
-`SurveyController#get` → `SurveyCache#get`: Caffeine → Redis → MongoDB. Sau đó `StatsCounter#viewed` tăng `views` và thêm
+`SurveyController#get` → `SurveyCache#get`: Caffeine → MongoDB. Sau đó `StatsCounter#viewed` tăng `views` và thêm
 userId vào HyperLogLog. Lỗi Redis ở bước đếm chỉ được log.
 
 Test: `SurveyCacheTest`.
 
-### L2. Sửa khảo sát (làm mới cache)
+### L2. Sửa, mở, đóng khảo sát
 
-`SurveyAdminService#update` → `findAndModify` trên MongoDB → `SurveyCache#invalidate`: xóa tầng 1, xóa Redis, Pub/Sub; chờ
-1 giây; làm lại lần nữa. Mở khảo sát (`open`) thì nạp sẵn cache SAU khi xóa xong.
+`SurveyAdminService#update`: `findAndModify` với điều kiện `status = DRAFT`; đã mở thì 409. Nội dung bất biến khi đã mở,
+nên cache không bao giờ giữ nội dung cũ. `open` / `close` đổi trạng thái rồi `SurveyCache#evict` bỏ bản cache của
+instance này; instance khác thấy sau tối đa 5 giây (TTL). `open` nạp sẵn cache và số suất quà.
 
-Test: `updatingSurvey_invalidatesBothCacheLayers_immediately`.
+Test: `openSurvey_cannotBeEdited_...`, `draftSurvey_canBeEdited_...`, `closingASurvey_...`.
 
 ### L3. Làm bài (ghi nhiều): chế độ `buffered` (mặc định)
 
@@ -108,8 +108,8 @@ Test: `RateLimitTest`.
 |---|---|---|
 | 1 | `application.yml` | Ý nghĩa từng TTL |
 | 2 | `survey/Survey`, `Question` | Vì sao một document cho cả form |
-| 3 | `survey/SurveyCache` | Toàn bộ javadoc đầu class; `get`, `invalidate` |
-| 4 | `survey/SurveyAdminService` | Sửa DB trước, xóa cache sau |
+| 3 | `survey/SurveyCache` | Toàn bộ javadoc đầu class: vì sao một tầng là đủ; `get` gộp tải |
+| 4 | `survey/SurveyAdminService` | Chỉ sửa lúc DRAFT: bất biến thay cho xóa cache |
 | 5 | `response/SurveyResponse` | Vì sao `_id = surveyId:userId`; ghi phân tán |
 | 6 | `response/AnswerWrites` | Điều kiện seq làm ghi giao hoán, idempotent; `bulkWrite` không theo thứ tự |
 | 7 | `response/AnswerDraft` | Vì sao cần bản nháp; 4 script Lua |
@@ -138,6 +138,8 @@ Test: `RateLimitTest`.
 | `RewardService#initialize`: đặt còn lại = số suất (không trừ người đã trúng) | `whenRedisLosesTheQuota_...` |
 | `ResponseService#start`: luôn gọi `counter.started` (bỏ kiểm tra `getUpsertedId`) | `manyConcurrentStarts_...` (đếm 20 thay vì 1) |
 | `ResponseService#submit`: bỏ nhánh `status == SUBMITTED` và bỏ điều kiện `IN_PROGRESS` | `submit_twice_...` (đếm 2) |
-| `SurveyCache#writeToRedis`: không cache `__NOT_FOUND__` | `unknownSurvey_isCachedAsNotFound_...` |
+| `SurveyCache#loadFromMongo`: bỏ `defaultIfEmpty` (không cache "không có") | `unknownSurvey_isCachedAsNotFound_...` |
+| `SurveyAdminService#update`: bỏ điều kiện `status = DRAFT` | `openSurvey_cannotBeEdited_...`, `draftSurvey_canBeEdited_...` |
+| `SurveyAdminService#modify`: bỏ `cache.evict` | `closingASurvey_...` (vẫn nhận câu trả lời sau khi đóng, tới khi hết TTL) |
 | `SurveyAdminService#open`: bỏ `cache.warmUp` | `openSurvey_isServedFromCache_...` (khảo sát chưa nằm sẵn trong cache, xóa khỏi DB là 404) |
 | `StatsService#get`: chỉ đọc Redis | `whenRedisLosesTheCounters_...` |

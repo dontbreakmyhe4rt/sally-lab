@@ -1,7 +1,5 @@
 # MongoDB và Redis do Testcontainers khởi động (xem IntegrationTestBase). Rút ngắn mọi mốc thời gian để test nhanh.
 sally:
-  cache:
-    second-delete-delay: 200ms
   stats:
     flush-interval-ms: 200
   autosave:

@@ -11,7 +11,7 @@ Content-Type: application/json
 
 > {% client.global.set("surveyId", response.body.id); %}
 
-### 2. Mở khảo sát (nạp sẵn cache)
+### 2. Mở khảo sát (nạp sẵn cache). Từ đây nội dung bất biến: PUT /admin/surveys/{id} trả 409.
 POST http://localhost:8080/admin/surveys/{{surveyId}}/open
 
 ### 3. Người dùng mở form (đọc qua cache, đếm lượt xem)

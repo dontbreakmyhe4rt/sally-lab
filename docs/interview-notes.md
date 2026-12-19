@@ -11,7 +11,7 @@ Tự trả lời to trước, rồi mới đọc gợi ý. Con số trong lab l�
 > câu trả lời khi người dùng chọn, nên một người làm 20 câu là 20 lần ghi, cộng thêm bộ đếm lượt xem, lượt bắt đầu, lượt nộp.
 >
 > Tôi tách ba loại tải và giải từng loại:
-> - đọc định nghĩa form: cache 2 tầng (trong JVM và Redis);
+> - đọc định nghĩa form: cache trong JVM, vì nội dung khảo sát bất biến khi đã mở;
 > - lưu câu trả lời: mỗi bài làm một document, lưu một câu là một update một trường, có điều kiện;
 > - bộ đếm: đếm trên Redis vì mọi người cùng tăng một con số, rồi định kỳ chép sang MongoDB."
 
@@ -20,18 +20,37 @@ Tự trả lời to trước, rồi mới đọc gợi ý. Con số trong lab l�
 - Mỗi người: 1 lần mở form + 1 lần bắt đầu + 20 câu + 1 lần nộp ≈ **23 request**, trong đó **21 là ghi**.
 - Đỉnh: 125–250 người/giây × 23 ≈ **3.000–6.000 request/giây**, phần lớn là ghi câu trả lời.
 
-## 2. Vì sao cache 2 tầng, không chỉ Redis?
+## 2. Cache định nghĩa khảo sát: vì sao chỉ Caffeine, không Redis, không 2 tầng?
 
-- Mọi người đọc **cùng một key**. Chỉ dùng Redis thì key đó nằm trên một node Redis: hot key, nghẽn mạng và CPU của node đó.
-- Tầng 1 (Caffeine trong JVM) chặn phần lớn request trước khi ra mạng. TTL ngắn (5 giây) vì mỗi instance giữ bản riêng.
-- Đánh đổi: các instance có thể lệch nhau tối đa 5 giây khi admin sửa form. Giảm bằng Pub/Sub báo xóa tầng 1.
+Dữ liệu **nhỏ, đọc cực nhiều, ai đọc cũng như nhau, và bất biến khi đã mở**: đúng hình mẫu của cache trong JVM.
+
+- **Vì sao không chỉ Redis:** mọi lượt mở form VÀ mọi lần lưu câu (phải đọc câu hỏi để kiểm tra) đọc **cùng một key**.
+  Một key nằm trên một node, thêm node không chia được tải. 25.000 lần/giây × 4KB ≈ 100MB/s (~800Mbps) ra từ một node,
+  sát trần card mạng 1Gbps; lại tranh tài nguyên với stream và bản nháp của đường ghi. Các cách chữa hot key (đọc
+  replica, nhân bản key, client-side caching) rốt cuộc đều là giữ một bản trong JVM.
+- **Vì sao không cần thêm tầng Redis sau Caffeine:** mỗi instance đọc MongoDB tối đa một lần mỗi 5 giây cho mỗi khảo
+  sát. 20 instance là 4 lần đọc/giây, **không phụ thuộc TPS**. Tầng Redis chỉ đáng khi có hàng trăm instance hoặc dựng
+  giá trị cache tốn kém; đọc một document theo `_id` thì không.
+- **Phần khó của cache là xóa, không phải số tầng.** Thay vì Pub/Sub và xóa hai lần, tôi loại bỏ vấn đề: nội dung chỉ sửa
+  được lúc DRAFT, đã mở thì 409 (muốn đổi thì tạo khảo sát mới). Cũng đúng nghiệp vụ: đổi câu hỏi khi đã có người trả
+  lời làm lệch kết quả.
+- **Thứ còn đổi là trạng thái (mở/đóng):** instance xử lý request quản trị bỏ cache ngay; instance khác thấy trễ tối đa
+  5 giây. Một bản cache mang trạng thái OPEN luôn có nội dung đúng, nên điều tệ nhất là nhận thêm câu trả lời vài giây
+  sau khi đóng. Cần đóng đúng từng mili giây thì lưu hạn chót `closesAt` (bất biến) để mỗi instance tự so đồng hồ.
+
+> "Tôi từng làm 2 tầng, đo lại thì tầng Redis không đem lại gì: DB chỉ nhận vài lần đọc mỗi giây. Phần khó thật là xóa
+> cache, và tôi bỏ được nó bằng cách cho dữ liệu bất biến. Cache dễ nhất là cache của dữ liệu không bao giờ đổi."
+
+Phân biệt với phía ghi: cache trong JVM chỉ giải bài toán **đọc**. Câu trả lời của người dùng thì cần chỗ dùng chung và
+bền (Redis Stream rồi MongoDB): gom trong bộ nhớ JVM thì instance chết là mất, và instance khác không đọc được bản nháp.
 
 ## 3. Cache stampede xử lý thế nào?
 
 - `AsyncCache.get(key, loader)` của Caffeine: trong một JVM, nhiều request cùng key chỉ tải **một lần**, các request khác
   chờ chung một future. Cả cụm còn tối đa N lần đọc DB (N = số instance).
 - Nạp sẵn cache khi **mở** khảo sát, trước khi gửi thông báo.
-- TTL ở Redis cộng độ lệch ngẫu nhiên để các key không hết hạn cùng lúc (avalanche).
+- Avalanche (nhiều key hết hạn cùng lúc): với cache trong JVM, mỗi lần hết hạn chỉ là MỘT lần đọc DB của một instance
+  (đã gộp tải), nên không thành vấn đề. Cache dùng chung (Redis) thì cộng độ lệch ngẫu nhiên vào TTL.
 - Chi tiết kỹ thuật hay bị hỏi: future được chia sẻ nên dùng `Mono.fromFuture(..., suppressCancel = true)`. Một client ngắt
   kết nối không được hủy future mà người khác đang chờ.
 
@@ -166,7 +185,7 @@ Người dùng chọn A rồi đổi sang B, nhưng request B tới trước. Kh
 
 | Chức năng | Hành vi |
 |---|---|
-| Đọc form | Tầng 1 vẫn phục vụ; hết tầng 1 thì đọc MongoDB (chậm hơn, nhưng gộp tải nên không dồn) |
+| Đọc form | Không ảnh hưởng: cache nằm trong JVM, không dùng Redis |
 | Lưu câu trả lời | Chế độ buffered tự chuyển sang ghi thẳng MongoDB (chậm hơn, vẫn đúng); nộp bài tạm lỗi |
 | Nhận quà | Báo lỗi, người dùng bấm lại sau; không bao giờ phát thừa |
 | Rate limit | Cho qua (fail-open); lớp load shedding vẫn bảo vệ instance |
@@ -189,8 +208,9 @@ Nguyên tắc: **đếm là việc phụ, không được làm hỏng việc ch�
 | Index | Thiếu index (quét cả collection), thừa index (mỗi lần ghi cập nhật thêm) |
 | | Mỗi replica set chỉ **một node nhận ghi**: sức ghi có trần, vượt thì phải sharding |
 
-> "MongoDB nhanh khi dùng đúng cách. Tôi đặt Redis phía trước cho đúng những việc MongoDB làm kém: hàng chục nghìn người
-> đọc cùng một document, hàng nghìn người cùng sửa một con số, và gom nhiều lần ghi nhỏ thành ít lần ghi lớn."
+> "MongoDB nhanh khi dùng đúng cách. Hàng chục nghìn người đọc cùng một document thì tôi chặn bằng cache trong JVM. Redis
+> chỉ đặt trước MongoDB cho đúng những việc MongoDB làm kém: hàng nghìn người cùng sửa một con số, và gom nhiều lần ghi
+> nhỏ thành ít lần ghi lớn."
 
 ## 13. Flash sale: N suất, hàng nghìn người tranh
 
@@ -243,8 +263,9 @@ Nguyên tắc: **lớp rẻ chặn trước**. Không tốn một lệnh Redis c
 
 ## Câu chốt 30 giây
 
-> "Tôi không coi tải cao là một bài toán chung. Tôi tách theo hình dạng của tải: đọc dồn vào một chỗ thì cache 2 tầng và
-> gộp tải; ghi nhiều thì gom thành lô qua Redis Stream, mỗi lệnh có điều kiện seq nên ghi lại không sai; nhiều người
-> tranh một con số như bộ đếm hay số suất quà thì đưa lên Redis, xử lý nguyên khối bằng Lua. Và khi tải vượt sức chịu,
-> hệ thống chủ động từ chối sớm thay vì phục vụ chậm cho tất cả. Mỗi chỗ tôi đều chọn rõ cái gì được phép mất: câu
-> trả lời thì không, vài lượt đếm thì được, suất quà thì thà phát thiếu chứ không phát thừa."
+> "Tôi không coi tải cao là một bài toán chung. Tôi tách theo hình dạng của tải: đọc dồn vào một chỗ thì cache trong
+> JVM, gộp tải, và cho dữ liệu bất biến để khỏi phải xóa cache; ghi nhiều thì gom thành lô qua Redis Stream, mỗi lệnh có
+> điều kiện seq nên ghi lại không sai; nhiều người tranh một con số như bộ đếm hay số suất quà thì đưa lên Redis, xử lý
+> nguyên khối bằng Lua. Và khi tải vượt sức chịu, hệ thống chủ động từ chối sớm thay vì phục vụ chậm cho tất cả. Mỗi chỗ
+> tôi đều chọn rõ cái gì được phép mất: câu trả lời thì không, vài lượt đếm thì được, suất quà thì thà phát thiếu chứ
+> không phát thừa."
