@@ -1,5 +1,6 @@
 package com.sallylab.response;
 
+import com.sallylab.config.AutosaveProperties;
 import com.sallylab.stats.StatsCounter;
 import com.sallylab.survey.Question;
 import com.sallylab.survey.Survey;

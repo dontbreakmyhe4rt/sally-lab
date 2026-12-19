@@ -1,5 +1,6 @@
 package com.sallylab.web;
 
+import com.sallylab.config.ProtectionProperties;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.Ordered;

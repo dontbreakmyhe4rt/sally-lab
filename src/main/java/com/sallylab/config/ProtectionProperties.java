@@ -1,11 +1,11 @@
-package com.sallylab.web;
+package com.sallylab.config;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 import java.time.Duration;
 
 /**
- * Chống quá tải ({@code sally.protection}). Xem {@link LoadSheddingFilter} và {@link RateLimitFilter}.
+ * Chống quá tải ({@code sally.protection}). Xem {@link com.sallylab.web.LoadSheddingFilter} và {@link com.sallylab.web.RateLimitFilter}.
  *
  * @param maxInFlight    số request đang xử lý tối đa trên một instance; vượt thì 503
  * @param requestTimeout request chạy quá chừng này thì cắt, trả 503

@@ -1,5 +1,6 @@
 package com.sallylab.web;
 
+import com.sallylab.config.ProtectionProperties;
 import org.springframework.core.Ordered;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;

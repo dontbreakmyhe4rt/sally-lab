@@ -1,5 +1,6 @@
 package com.sallylab.response;
 
+import com.sallylab.config.AutosaveProperties;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;

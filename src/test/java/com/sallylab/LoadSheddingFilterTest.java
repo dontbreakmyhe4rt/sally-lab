@@ -1,7 +1,7 @@
 package com.sallylab;
 
+import com.sallylab.config.ProtectionProperties;
 import com.sallylab.web.LoadSheddingFilter;
-import com.sallylab.web.ProtectionProperties;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpStatus;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;

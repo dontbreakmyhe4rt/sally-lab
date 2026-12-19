@@ -3,6 +3,7 @@ package com.sallylab.survey;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sallylab.cache.LocalCache;
+import com.sallylab.config.SurveyCacheProperties;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;

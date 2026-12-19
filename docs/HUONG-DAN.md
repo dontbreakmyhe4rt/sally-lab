@@ -111,7 +111,7 @@ Test: `RateLimitTest`.
 
 | # | File | Tập trung vào |
 |---|---|---|
-| 1 | `application.yml` và các `*Properties` | Ý nghĩa từng TTL; mỗi tính năng một lớp properties trong package của nó (`SurveyCacheProperties`, `AutosaveProperties`, `StatsProperties`, `RewardProperties`, `ProtectionProperties`) |
+| 1 | `application.yml` và các `*Properties` | Ý nghĩa từng TTL; mỗi tính năng một lớp properties, tất cả trong package `config` (`SurveyCacheProperties`, `AutosaveProperties`, `StatsProperties`, `RewardProperties`, `ProtectionProperties`) |
 | 2 | `survey/Survey`, `Question` | Vì sao một document cho cả form |
 | 3 | `cache/LocalCache`, `survey/SurveyCache` | Gộp tải, cache kết quả rỗng, `suppressCancel`; Caffeine → Redis → MongoDB, chỉ admin ghi Redis |
 | 4 | `survey/SurveyAdminService` | Chỉ sửa lúc DRAFT: bất biến thay cho xóa cache |

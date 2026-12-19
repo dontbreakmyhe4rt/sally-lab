@@ -1,4 +1,4 @@
-package com.sallylab.response;
+package com.sallylab.config;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
@@ -6,7 +6,7 @@ import java.time.Duration;
 
 /**
  * Lưu câu trả lời ({@code sally.autosave}). {@code reclaimIntervalMs} chỉ được đọc trong {@code @Scheduled} của
- * {@link AnswerStreamConsumer}.
+ * {@link com.sallylab.response.AnswerStreamConsumer}.
  */
 @ConfigurationProperties(prefix = "sally.autosave")
 public record AutosaveProperties(Mode mode, String stream, String deadLetterStream, String group, int batchSize,

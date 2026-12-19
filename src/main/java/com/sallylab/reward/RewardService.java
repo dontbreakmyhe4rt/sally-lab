@@ -2,6 +2,7 @@ package com.sallylab.reward;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import com.sallylab.config.RewardProperties;
 import com.sallylab.response.ResponseStatus;
 import com.sallylab.response.SurveyResponse;
 import com.sallylab.survey.Survey;
