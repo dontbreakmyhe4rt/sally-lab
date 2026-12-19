@@ -3,10 +3,11 @@ package com.sallylab.survey;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sallylab.cache.LocalCache;
-import com.sallylab.cache.LocalCaches;
 import com.sallylab.config.SallyProperties;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.data.mongodb.core.ReactiveMongoTemplate;
 import org.springframework.data.redis.core.ReactiveStringRedisTemplate;
 import org.springframework.data.redis.core.script.RedisScript;
@@ -20,7 +21,7 @@ import java.util.List;
  * Cache định nghĩa khảo sát:
  *
  * <pre>
- *  get(id) ─► Caffeine (cache {@value #CACHE} của LocalCaches, 5 giây) ─miss─► Redis survey:{id} ─miss─► MongoDB
+ *  get(id) ─► Caffeine ({@link LocalCache}, 5 giây) ─miss─► Redis survey:{id} ─miss─► MongoDB
  *                                                                              ▲
  *  mở / đóng khảo sát (admin) ── ghi MongoDB xong ── ghi bản mới vào Redis ────┘  (chỉ admin ghi, chỉ ghi version mới hơn)
  * </pre>
@@ -63,8 +64,8 @@ public class SurveyCache {
 
     private static final Logger log = LoggerFactory.getLogger(SurveyCache.class);
 
-    /** Tên cache trong {@code sally.cache.specs}. */
-    public static final String CACHE = "surveys";
+    /** Tên cache trong metrics ({@code cache.gets{cache=surveys}}). */
+    static final String CACHE = "surveys";
 
     /**
      * Ghi bản khảo sát nếu Redis chưa có, hoặc có nhưng version nhỏ hơn. Trả 1 nếu đã ghi, 0 nếu bỏ qua (bản cũ hơn).
@@ -89,12 +90,13 @@ public class SurveyCache {
     private final LocalCache<String, Survey> local;
 
     public SurveyCache(ReactiveMongoTemplate mongo, ReactiveStringRedisTemplate redis, ObjectMapper json,
-                       LocalCaches caches, SallyProperties props) {
+                       SallyProperties props, ObjectProvider<MeterRegistry> registry) {
         this.mongo = mongo;
         this.redis = redis;
         this.json = json;
         this.redisTtl = props.cache().surveyRedisTtl();
-        this.local = caches.get(CACHE);
+        this.local = LocalCache.of(CACHE, props.cache().surveyTtl(), props.cache().surveyMaxSize(),
+                registry.getIfAvailable());
     }
 
     /** Rỗng nếu khảo sát không tồn tại. */

@@ -1,6 +1,6 @@
 # Hướng dẫn đọc sally-lab (khoảng 2,5 giờ)
 
-39 file Java chính, 10 file test. Đọc theo thứ tự dưới đây; mỗi file có chú thích giải thích "vì sao" ngay trong code.
+38 file Java chính, 10 file test. Đọc theo thứ tự dưới đây; mỗi file có chú thích giải thích "vì sao" ngay trong code.
 
 ## 1. Năm ý cần nhớ
 
@@ -41,7 +41,7 @@
 
 ### L1. Mở form (đọc nhiều)
 
-`SurveyController#get` → `SurveyCache#get` → cache `surveys` của bean chung `LocalCaches` (Caffeine) → trượt thì Redis
+`SurveyController#get` → `SurveyCache#get` → Caffeine (`LocalCache`) → trượt thì Redis
 `survey:{id}` → không có thì MongoDB (không ghi lại Redis). Sau đó `StatsCounter#viewed` tăng `views` và thêm userId vào
 HyperLogLog. Lỗi Redis ở bước đếm chỉ được log.
 
@@ -113,7 +113,7 @@ Test: `RateLimitTest`.
 |---|---|---|
 | 1 | `application.yml` | Ý nghĩa từng TTL |
 | 2 | `survey/Survey`, `Question` | Vì sao một document cho cả form |
-| 3 | `cache/LocalCaches`, `cache/LocalCache`, `survey/SurveyCache` | Bean cache chung: cấu hình theo tên, metrics, gộp tải, cache kết quả rỗng; vì sao một tầng là đủ |
+| 3 | `cache/LocalCache`, `survey/SurveyCache` | Gộp tải, cache kết quả rỗng, `suppressCancel`; Caffeine → Redis → MongoDB, chỉ admin ghi Redis |
 | 4 | `survey/SurveyAdminService` | Chỉ sửa lúc DRAFT: bất biến thay cho xóa cache |
 | 5 | `response/SurveyResponse` | Vì sao `_id = surveyId:userId`; ghi phân tán |
 | 6 | `response/AnswerWrites` | Điều kiện seq làm ghi giao hoán, idempotent; `bulkWrite` không theo thứ tự |
@@ -143,8 +143,8 @@ Test: `RateLimitTest`.
 | `RewardService#initialize`: đặt còn lại = số suất (không trừ người đã trúng) | `whenRedisLosesTheQuota_...` |
 | `ResponseService#start`: luôn gọi `counter.started` (bỏ kiểm tra `getUpsertedId`) | `manyConcurrentStarts_...` (đếm 20 thay vì 1) |
 | `ResponseService#submit`: bỏ nhánh `status == SUBMITTED` và bỏ điều kiện `IN_PROGRESS` | `submit_twice_...` (đếm 2) |
-| `LocalCache#get`: bỏ `defaultIfEmpty` (không cache "không có") | `LocalCachesTest.emptyResult_isCachedToo`, `unknownSurvey_isCachedAsNotFound_...` |
-| `LocalCache#get`: bỏ `cache.get(key, ...)`, gọi thẳng loader | `LocalCachesTest.concurrentMisses_...` (100 lần tải thay vì 1) |
+| `LocalCache#get`: bỏ `defaultIfEmpty` (không cache "không có") | `LocalCacheTest.emptyResult_isCachedToo`, `unknownSurvey_isCachedAsNotFound_...` |
+| `LocalCache#get`: bỏ `cache.get(key, ...)`, gọi thẳng loader | `LocalCacheTest.concurrentMisses_...` (100 lần tải thay vì 1) |
 | Script `PUBLISH_IF_NEWER`: bỏ phần so version, luôn `SET` | `anOlderVersion_neverOverwritesANewerCopy` (bản OPEN cũ đè bản CLOSED) |
 | `SurveyCache#loadFromRedisOrMongo`: đọc MongoDB xong ghi lại Redis | `whenRedisLosesTheCopy_...` đỏ. Vì sao còn sai hơn thế? (đọc bản OPEN, admin đóng, rồi bản OPEN cũ đè lên Redis tới hết TTL 30 ngày) |
 | `SurveyAdminService#update`: bỏ điều kiện `status = DRAFT` | `openSurvey_cannotBeEdited_...`, `draftSurvey_canBeEdited_...` |

@@ -5,7 +5,7 @@
 //   2. k6 run -e BASE=http://localhost:8080 -e SURVEY=<surveyId> load/survey-burst.js
 //
 // Đọc kết quả: http_req_duration p(95), p(99) theo từng tag "name"; http_req_failed phải gần 0.
-// Thử bỏ cache (đặt sally.cache.specs.surveys.ttl rất nhỏ, ví dụ 1ms) để thấy p99 của GET /surveys/{id} và tải MongoDB tăng thế nào.
+// Thử bỏ cache (đặt sally.cache.survey-ttl rất nhỏ, ví dụ 1ms) để thấy p99 của GET /surveys/{id} và tải MongoDB tăng thế nào.
 // So sánh gom ghi: chạy với sally.autosave.mode=direct rồi =buffered, xem p99 của save-answer và số thao tác ghi của
 // MongoDB (mongostat, cột insert/update) ở hai lần chạy.
 // Khảo sát có quà (rewardQuota): mọi người bấm nhận quà ngay sau khi nộp; xem p99 của claim-reward khi đã hết suất.

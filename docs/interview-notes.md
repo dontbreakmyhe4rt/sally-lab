@@ -48,11 +48,10 @@ Dữ liệu **nhỏ, đọc cực nhiều, ai đọc cũng như nhau, và bất 
 > version mới hơn. Hot path dừng ở cache trong JVM, Redis chỉ đỡ instance mới và lúc MongoDB gặp sự cố. Phần khó của cache
 > là xóa, và tôi bỏ được nó bằng cách cho dữ liệu bất biến."
 
-**Tổ chức trong code:** mọi cache trong JVM đi qua MỘT bean `LocalCaches`: khai báo theo tên trong `sally.cache.specs`
-(TTL, `max-size` bắt buộc), tự có metrics `cache.gets{cache=surveys, result=hit|miss}`, gộp tải và cache kết quả rỗng
-viết một lần trong `LocalCache`. Lý do: cache không giới hạn là nguồn rò bộ nhớ kinh điển, và không đo tỉ lệ trúng thì
-không biết cache có đang làm việc không. Không dùng `@Cacheable` vì với Mono, gộp tải và kết quả rỗng nằm khuất trong
-proxy, khó thấy và khó test.
+**Tổ chức trong code:** phần dễ sai nhất (gộp tải cùng key, cache cả kết quả rỗng, không cache lỗi, `suppressCancel`)
+tách thành một helper nhỏ `LocalCache`, có test riêng và metrics `cache.gets{cache=surveys, result=hit|miss}`. Không
+dựng cả bean quản lý cache vì chỉ có 2 cache; cờ "hết suất" chỉ cần một `Cache<String, Boolean>` thường của Caffeine.
+Không dùng `@Cacheable` vì với Mono, gộp tải và kết quả rỗng nằm khuất trong proxy, khó thấy và khó test.
 
 Phân biệt với phía ghi: cache trong JVM chỉ giải bài toán **đọc**. Câu trả lời của người dùng thì cần chỗ dùng chung và
 bền (Redis Stream rồi MongoDB): gom trong bộ nhớ JVM thì instance chết là mất, và instance khác không đọc được bản nháp.

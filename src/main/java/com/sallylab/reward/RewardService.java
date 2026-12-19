@@ -1,7 +1,8 @@
 package com.sallylab.reward;
 
-import com.sallylab.cache.LocalCache;
-import com.sallylab.cache.LocalCaches;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
+import com.sallylab.config.SallyProperties;
 import com.sallylab.response.ResponseStatus;
 import com.sallylab.response.SurveyResponse;
 import com.sallylab.survey.Survey;
@@ -34,8 +35,8 @@ import static org.springframework.data.mongodb.core.query.Criteria.where;
  *
  * <h2>Ba lớp, rẻ nhất chặn trước</h2>
  * <ol>
- *   <li><b>Cờ hết suất trong JVM</b> (cache {@value #SOLD_OUT_CACHE} của {@link LocalCaches}, 10 giây): hàng nghìn
- *       request bấm sau đó trả lời ngay, không gọi Redis, không gọi MongoDB. Sau khi hết suất, đây là phần lớn traffic.</li>
+ *   <li><b>Cờ hết suất trong JVM</b> (Caffeine, {@code sally.reward.sold-out-ttl}): hàng nghìn request bấm sau đó trả
+ *       lời ngay, không gọi Redis, không gọi MongoDB. Sau khi hết suất, đây là phần lớn traffic.</li>
  *   <li><b>Script Lua trên Redis:</b> quyết định ai trúng. Không bao giờ phát quá số suất.</li>
  *   <li><b>MongoDB {@code reward_winners}</b> với {@code _id = surveyId:userId}: nguồn sự thật, khóa duy nhất chặn trùng.</li>
  * </ol>
@@ -52,9 +53,6 @@ import static org.springframework.data.mongodb.core.query.Criteria.where;
 public class RewardService {
 
     private static final Logger log = LoggerFactory.getLogger(RewardService.class);
-
-    /** Tên cache cờ "hết suất" trong {@code sally.cache.specs}. */
-    public static final String SOLD_OUT_CACHE = "reward-sold-out";
 
     private static final long NOT_INITIALIZED = -1;
     private static final long SOLD_OUT = 0;
@@ -94,19 +92,23 @@ public class RewardService {
     private final ReactiveStringRedisTemplate redis;
     private final ReactiveMongoTemplate mongo;
     private final SurveyCache surveys;
-    private final LocalCache<String, Boolean> soldOut;
+    /** Cờ "hết suất" theo surveyId. Chỉ đọc/ghi một giá trị có sẵn, không tải gì: Caffeine đồng bộ là đủ. */
+    private final Cache<String, Boolean> soldOut;
 
     public RewardService(ReactiveStringRedisTemplate redis, ReactiveMongoTemplate mongo, SurveyCache surveys,
-                         LocalCaches caches) {
+                         SallyProperties props) {
         this.redis = redis;
         this.mongo = mongo;
         this.surveys = surveys;
-        // Hết hạn sau một lúc (TTL trong sally.cache.specs): suất được trả lại (ghi MongoDB lỗi) thì vẫn có người nhận.
-        this.soldOut = caches.get(SOLD_OUT_CACHE);
+        // Hết hạn sau một lúc: suất được trả lại (ghi MongoDB lỗi) thì vẫn có người nhận được.
+        this.soldOut = Caffeine.newBuilder()
+                .expireAfterWrite(props.reward().soldOutTtl())
+                .maximumSize(10_000)
+                .build();
     }
 
     public Mono<RewardResult> claim(String surveyId, String userId) {
-        if (soldOut.getIfPresent(surveyId).isPresent()) {
+        if (soldOut.getIfPresent(surveyId) != null) {
             return Mono.just(new RewardResult(RewardStatus.SOLD_OUT));
         }
         return rewardSurvey(surveyId)

@@ -3,20 +3,13 @@ package com.sallylab.config;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 import java.time.Duration;
-import java.util.Map;
 
 /** Tham số trong application.yml, tiền tố {@code sally}. Ý nghĩa từng tham số: xem chú thích trong application.yml. */
 @ConfigurationProperties(prefix = "sally")
-public record SallyProperties(Cache cache, Stats stats, Autosave autosave, Protection protection) {
+public record SallyProperties(Cache cache, Stats stats, Autosave autosave, Reward reward, Protection protection) {
 
-    /**
-     * @param specs          mọi cache trong JVM của ứng dụng, theo tên. Xem {@code LocalCaches}.
-     * @param surveyRedisTtl bản khảo sát ghi vào Redis lúc mở/đóng sống bao lâu. Xem {@code SurveyCache}.
-     */
-    public record Cache(Map<String, Spec> specs, Duration surveyRedisTtl) {
-
-        public record Spec(Duration ttl, long maxSize) {
-        }
+    /** Cache định nghĩa khảo sát: Caffeine ({@code surveyTtl}, {@code surveyMaxSize}) rồi Redis ({@code surveyRedisTtl}). */
+    public record Cache(Duration surveyTtl, long surveyMaxSize, Duration surveyRedisTtl) {
     }
 
     /** flushIntervalMs chỉ được đọc trong {@code @Scheduled} của StatsFlusher. */
@@ -38,6 +31,9 @@ public record SallyProperties(Cache cache, Stats stats, Autosave autosave, Prote
         DIRECT,
         /** Ghi Redis (bản nháp + stream) rồi trả lời ngay; consumer gom thành bulkWrite sang MongoDB. */
         BUFFERED
+    }
+
+    public record Reward(Duration soldOutTtl) {
     }
 
     public record Protection(int maxInFlight, Duration requestTimeout, RateLimit rateLimit) {

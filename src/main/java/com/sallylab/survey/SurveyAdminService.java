@@ -80,7 +80,7 @@ public class SurveyAdminService {
     /**
      * Phát hành khảo sát: ghi MongoDB, ghi ngay bản OPEN vào Redis ({@link SurveyCache#publish}), nạp sẵn Caffeine của
      * instance này và số suất quà, để đợt truy cập đầu tiên không dồn xuống DB. Từ đây nội dung bất biến.
-     * Instance khác thấy trạng thái OPEN sau tối đa TTL của cache {@code surveys} (5 giây), và nạp từ Redis.
+     * Instance khác thấy trạng thái OPEN sau tối đa {@code sally.cache.survey-ttl} (5 giây), và nạp từ Redis.
      */
     public Mono<Survey> open(String id) {
         return modify(id, statusUpdate(SurveyStatus.OPEN))
@@ -89,7 +89,7 @@ public class SurveyAdminService {
 
     /**
      * Đóng khảo sát: ghi MongoDB rồi ghi bản CLOSED đè lên Redis. Instance khác có thể nhận thêm câu trả lời tối đa TTL
-     * của cache {@code surveys} sau đó (xem SurveyCache).
+     * {@code sally.cache.survey-ttl} sau đó (xem SurveyCache).
      */
     public Mono<Survey> close(String id) {
         return modify(id, statusUpdate(SurveyStatus.CLOSED));
