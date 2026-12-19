@@ -1,0 +1,51 @@
+### 1. Tạo khảo sát (quản trị)
+POST http://localhost:8080/admin/surveys
+Content-Type: application/json
+
+{"title": "Khảo sát mức độ hài lòng", "questions": [
+  {"id": "q1", "type": "SINGLE_CHOICE", "text": "Bạn hài lòng không?", "required": true, "options": ["Có", "Bình thường", "Không"]},
+  {"id": "q2", "type": "MULTI_CHOICE", "text": "Bạn thích gì?", "required": false, "options": ["Giao diện", "Tốc độ", "Hỗ trợ"]},
+  {"id": "q3", "type": "TEXT", "text": "Góp ý thêm", "required": false},
+  {"id": "q4", "type": "RATING", "text": "Chấm điểm 1-5", "required": true}
+]}
+
+> {% client.global.set("surveyId", response.body.id); %}
+
+### 2. Mở khảo sát (nạp sẵn cache)
+POST http://localhost:8080/admin/surveys/{{surveyId}}/open
+
+### 3. Người dùng mở form (đọc qua cache, đếm lượt xem)
+GET http://localhost:8080/surveys/{{surveyId}}
+X-User-Id: alice
+
+### 4. Bắt đầu làm
+POST http://localhost:8080/surveys/{{surveyId}}/responses
+X-User-Id: alice
+
+### 5. Lưu từng câu ngay khi chọn (autosave)
+PUT http://localhost:8080/surveys/{{surveyId}}/responses/answers/q1
+X-User-Id: alice
+Content-Type: application/json
+
+{"value": "Có", "seq": 1}
+
+### 6. Lưu câu chấm điểm
+PUT http://localhost:8080/surveys/{{surveyId}}/responses/answers/q4
+X-User-Id: alice
+Content-Type: application/json
+
+{"value": 5, "seq": 1}
+
+### 7. Request cũ đến muộn (seq nhỏ hơn): bị bỏ qua, saved = false
+PUT http://localhost:8080/surveys/{{surveyId}}/responses/answers/q4
+X-User-Id: alice
+Content-Type: application/json
+
+{"value": 1, "seq": 1}
+
+### 8. Nộp bài (gọi lại lần nữa vẫn OK, không đếm thêm)
+POST http://localhost:8080/surveys/{{surveyId}}/responses/submit
+X-User-Id: alice
+
+### 9. Số liệu
+GET http://localhost:8080/surveys/{{surveyId}}/stats

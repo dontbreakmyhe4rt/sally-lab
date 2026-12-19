@@ -1,0 +1,104 @@
+# sally-lab: nền tảng khảo sát chịu tải cao
+
+Lab ôn phỏng vấn "hệ thống tải cao", dựng lại phần lõi của một nền tảng khảo sát trực tuyến:
+
+- **Đọc nhiều:** đầu đợt khảo sát, hàng chục nghìn người mở CÙNG MỘT form gần như cùng lúc.
+- **Ghi nhiều:** mỗi lần người dùng chọn một đáp án, frontend gọi backend **lưu ngay câu đó** (autosave), cộng thêm
+  bộ đếm lượt xem, lượt bắt đầu, lượt nộp, phân bố đáp án.
+
+**Stack:** Java 17 · Spring Boot 3.5 · **Spring WebFlux** · **MongoDB** (driver reactive) · **Redis** (Lettuce reactive) · Caffeine
+
+## Ba bài toán, ba cách giải
+
+```
+                 ┌────────────── ĐỌC NHIỀU, CÙNG MỘT KEY ──────────────┐
+GET /surveys/{id} ─► Caffeine (JVM, 5s) ─miss─► Redis (10 phút ± 10%) ─miss─► MongoDB
+                     gộp các lần tải cùng key        cache cả "không tồn tại"
+                     (chống stampede)                (chống penetration)
+
+                 ┌────────────── GHI NHIỀU, PHÂN TÁN ──────────────────┐
+PUT .../answers/{qid} ─► MongoDB: $set answers.{qid} trên document CỦA NGƯỜI ĐÓ
+                         điều kiện: status = IN_PROGRESS và seq mới > seq cũ (request đến muộn không đè)
+
+                 ┌────────────── GHI NHIỀU, DỒN VÀO MỘT CHỖ (hot key) ─┐
+mọi request ─► Redis HINCRBY stats:{id} / PFADD uv:{id} ─► StatsFlusher 5s/lần ─► MongoDB ($max, idempotent)
+```
+
+| Bài toán | Vì sao khó | Cách giải trong lab | File |
+|---|---|---|---|
+| Hàng chục nghìn người đọc một form | Mọi request đọc cùng một document; cache hết hạn là dồn xuống DB | Cache 2 tầng, gộp tải cùng key, TTL lệch ngẫu nhiên, cache kết quả rỗng, nạp sẵn khi mở khảo sát | `survey/SurveyCache` |
+| Sửa form khi đang có cache | Cache lệch DB | Sửa DB trước rồi **xóa** cache (2 lần, cách nhau 1 giây) + Pub/Sub xóa tầng 1 ở mọi instance | `SurveyCache#invalidate` |
+| Mỗi lần chọn đáp án là một lần ghi | Số lần ghi gấp hàng chục lần số người | Mỗi bài làm một document; lưu một câu = một `$set` một trường, có điều kiện | `response/ResponseService` |
+| Request đến sai thứ tự | Đáp án cũ đè đáp án mới | `seq` do client tăng dần; chỉ ghi khi seq mới lớn hơn | `ResponseService#saveAnswer` |
+| Bấm "bắt đầu", "nộp" nhiều lần | Trùng bài làm, đếm trùng | `_id = surveyId:userId`; nộp bằng update có điều kiện `IN_PROGRESS → SUBMITTED` | `ResponseService` |
+| Mọi người cùng tăng một bộ đếm | Hot key trên một document MongoDB | Đếm trên Redis, chép tổng sang MongoDB định kỳ | `stats/StatsCounter`, `StatsFlusher` |
+| Đếm người xem duy nhất | Lưu từng userId rất tốn bộ nhớ | HyperLogLog: ~12KB mỗi khảo sát, sai số ~0,81% | `StatsCounter#viewed` |
+| Redis mất dữ liệu, bộ đếm lệch | Số liệu sai | Đọc lấy số lớn hơn giữa Redis và MongoDB; tính lại started/submitted từ dữ liệu gốc | `StatsService` |
+
+## Chạy
+
+```bash
+docker compose up -d                 # MongoDB + Redis
+./mvnw spring-boot:run               # http://localhost:8080
+# thử API: http/requests.http (IntelliJ / VS Code REST Client)
+```
+
+Test (cần **Docker**, Testcontainers tự chạy MongoDB và Redis):
+
+```bash
+./mvnw test
+```
+
+Bắn tải (cần [k6](https://k6.io)):
+
+```bash
+k6 run -e BASE=http://localhost:8080 -e SURVEY=<surveyId> load/survey-burst.js
+```
+
+## API
+
+| Method | Đường dẫn | Ghi chú |
+|---|---|---|
+| POST | `/admin/surveys` | Tạo khảo sát (DRAFT) |
+| PUT | `/admin/surveys/{id}` | Sửa, xóa cache |
+| POST | `/admin/surveys/{id}/open` · `/close` | Mở (nạp sẵn cache) · đóng |
+| POST | `/admin/surveys/{id}/stats/rebuild` | Tính lại bộ đếm từ dữ liệu gốc |
+| GET | `/surveys/{id}` | Mở form: đọc qua cache, đếm lượt xem |
+| POST | `/surveys/{id}/responses` | Bắt đầu làm / mở lại bài dở (header `X-User-Id`) |
+| PUT | `/surveys/{id}/responses/answers/{qid}` | Lưu một câu: `{"value": ..., "seq": n}` |
+| POST | `/surveys/{id}/responses/submit` | Nộp bài (idempotent) |
+| GET | `/surveys/{id}/responses` | Xem bài của mình |
+| GET | `/surveys/{id}/stats` | Số liệu |
+
+## Test ↔ kịch bản
+
+| Test | Chứng minh |
+|---|---|
+| `SurveyCacheTest.openSurvey_isServedFromCache_evenAfterItIsGoneFromTheDatabase` | Đọc form không chạm DB |
+| `SurveyCacheTest.updatingSurvey_invalidatesBothCacheLayers_immediately` | Sửa xong đọc thấy ngay bản mới |
+| `SurveyCacheTest.unknownSurvey_isCachedAsNotFound_toProtectTheDatabase` | Id rác không xuống DB lần nữa |
+| `ResponseFlowTest.autosave_outOfOrderRequests_keepTheLatestAnswer` | Request cũ đến muộn không đè |
+| `ResponseFlowTest.autosave_eachQuestionIsAnIndependentField` | Mỗi câu một trường, chuẩn hóa giá trị |
+| `ResponseFlowTest.autosave_invalidValues_areRejected` | Kiểm tra theo định nghĩa câu hỏi |
+| `ResponseFlowTest.submit_twice_isIdempotent_andCountedOnce_andLocksTheAnswers` | Nộp 2 lần chỉ đếm 1, nộp rồi không sửa được |
+| `ResponseFlowTest.manyConcurrentStarts_forTheSameUser_createOneDocument_andCountOnce` | 20 request song song → 1 document |
+| `StatsTest.views_andUniqueViewers_areCountedInRedis_andFlushedToMongo` | Đếm trên Redis, chép sang MongoDB |
+| `StatsTest.whenRedisLosesTheCounters_theMongoSnapshotStillAnswers` | Redis mất dữ liệu vẫn còn số liệu |
+| `StatsTest.rebuild_recomputesStartedAndSubmitted_fromTheResponses` | Bộ đếm là dữ liệu dẫn xuất, tính lại được |
+
+## Ngoài phạm vi (để nói khi được hỏi sâu)
+
+- **Xuất Excel bất đồng bộ** (phần thứ hai của câu chuyện SALLY): xem `docs/interview-notes.md`, câu 8.
+- **Gom ghi (write-behind) cho câu trả lời:** ghi Redis trước, đẩy MongoDB theo lô. Nhanh hơn nhưng có thể mất dữ liệu: câu 4.
+- **Rate limiting, xác thực:** lab nhận diện người dùng bằng header `X-User-Id`.
+- **Sharding MongoDB:** câu 6.
+
+## Điểm cần để ý khi build lần đầu (code chưa được build trên máy soạn)
+
+1. **`@Scheduled` trả về `Mono`** (`StatsFlusher#flush`) cần Spring Framework 6.1+ (Boot 3.5 có 6.2). Nếu báo lỗi, đổi thành
+   `void` và gọi `.block()` bên trong.
+2. **Testcontainers cần Docker.** Không có Docker thì `mvn test` lỗi ở bước khởi động container.
+3. **Upsert đồng thời cùng `_id`:** test `manyConcurrentStarts...` dựa vào việc MongoDB (4.2+) tự thử lại upsert khi trùng khóa.
+   Nếu thấy `DuplicateKeyException`, bắt lỗi đó trong `ResponseService#start` và đọc lại document.
+4. **Đường dẫn map trong query** (`answers.q1.seq`): Spring Data ánh xạ được khóa của Map. Nếu báo lỗi đường dẫn, đổi kiểu
+   `answers` sang `org.bson.Document`.

@@ -1,0 +1,38 @@
+spring:
+  application:
+    name: sally-lab
+  webflux:
+    problemdetails:
+      enabled: true
+  data:
+    mongodb:
+      uri: ${MONGODB_URI:mongodb://localhost:27017/sally_lab}
+      # Tạo index khai báo bằng @Indexed / @CompoundIndex khi khởi động. Môi trường thật nên tạo index bằng migration.
+      auto-index-creation: true
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      # Gọi Redis quá thời gian này thì lỗi ngay, không để request treo theo Redis.
+      timeout: 500ms
+
+sally:
+  cache:
+    # Tầng 1 (Caffeine, trong JVM): ngắn, vì mỗi instance giữ bản riêng và có thể lệch nhau tối đa chừng này.
+    local-ttl: 5s
+    local-max-size: 10000
+    # Tầng 2 (Redis, dùng chung): dài hơn, cộng thêm độ lệch ngẫu nhiên tới 10% để các key không hết hạn cùng lúc.
+    redis-ttl: 10m
+    # Survey không tồn tại cũng được cache (chống penetration), nhưng ngắn.
+    not-found-ttl: 30s
+    # Xóa cache lần 2 sau khi sửa survey, để dọn bản cũ do một request đọc chậm ghi lại (delayed double delete).
+    second-delete-delay: 1s
+  stats:
+    # Bộ đếm sống trên Redis; định kỳ chép tổng sang MongoDB để báo cáo và để không mất khi Redis mất dữ liệu.
+    flush-interval-ms: 5000
+    flush-batch-size: 500
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics

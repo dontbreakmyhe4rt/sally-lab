@@ -1,0 +1,14 @@
+# Chạy ứng dụng ở máy: docker compose up -d, rồi ./mvnw spring-boot:run
+# `mvn test` KHÔNG cần file này (Testcontainers tự chạy MongoDB và Redis, nhưng cần Docker).
+services:
+  mongo:
+    image: mongo:7.0
+    ports:
+      - "27017:27017"
+
+  redis:
+    image: redis:7-alpine
+    # appendonly: Redis ghi log thao tác ra đĩa mỗi giây, khởi động lại không mất bộ đếm (mất tối đa ~1 giây).
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    ports:
+      - "6379:6379"

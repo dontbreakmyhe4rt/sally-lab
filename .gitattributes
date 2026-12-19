@@ -1,0 +1,6 @@
+# Giữ kết thúc dòng đúng cho từng hệ điều hành khi clone trên Windows.
+# Thiếu file này, Git trên Windows (core.autocrlf=true) có thể đổi mvnw sang CRLF
+# -> chạy ./mvnw trên Linux/macOS/Git Bash/CI báo lỗi "bad interpreter".
+/mvnw text eol=lf
+*.cmd text eol=crlf
+*.sh  text eol=lf
