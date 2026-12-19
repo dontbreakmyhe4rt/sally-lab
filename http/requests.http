@@ -43,9 +43,14 @@ Content-Type: application/json
 
 {"value": 1, "seq": 1}
 
-### 8. Nộp bài (gọi lại lần nữa vẫn OK, không đếm thêm)
+### 8. Nộp bài (gọi lại lần nữa vẫn OK, không đếm thêm).
+# Body không bắt buộc: bản sao câu trả lời client đang giữ, mỗi câu kèm seq cuối. Server bổ sung câu còn thiếu
+# (mất cùng Redis, bị 429/503), câu nào server đã có bản mới hơn hoặc bằng thì giữ nguyên.
 POST http://localhost:8080/surveys/{{surveyId}}/responses/submit
 X-User-Id: alice
+Content-Type: application/json
+
+{"answers": {"q1": {"value": "B", "seq": 2}, "q4": {"value": 1, "seq": 1}}}
 
 ### 9. Số liệu
 GET http://localhost:8080/surveys/{{surveyId}}/stats

@@ -86,6 +86,60 @@ class ResponseFlowTest extends IntegrationTestBase {
     }
 
     @Test
+    void submit_withTheClientsCopy_fillsInAnswersTheServerNeverReceived() {
+        String survey = createOpenSurvey("Bản sao của client");
+        String user = newUser();
+        start(survey, user).expectStatus().isOk();
+        answer(survey, user, "q1", "\"A\"", 1).expectStatus().isOk();
+        // q4 chưa từng tới server (bị 429 hoặc mất cùng Redis), nhưng client vẫn giữ trên màn hình.
+
+        submitWithCopy(survey, user, """
+                {"q1": {"value": "A", "seq": 1}, "q4": {"value": 5, "seq": 1}}""")
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.status").isEqualTo("SUBMITTED")
+                .jsonPath("$.answers.q1.value").isEqualTo("A")
+                .jsonPath("$.answers.q4.value").isEqualTo(5);
+    }
+
+    @Test
+    void submit_anOlderClientCopy_doesNotOverwriteANewerAnswer() {
+        String survey = createOpenSurvey("Bản sao cũ hơn");
+        String user = newUser();
+        start(survey, user).expectStatus().isOk();
+        answer(survey, user, "q1", "\"A\"", 1).expectStatus().isOk();
+        answer(survey, user, "q1", "\"C\"", 2).expectStatus().isOk();
+        answer(survey, user, "q4", "4", 1).expectStatus().isOk();
+
+        // Tab cũ còn giữ q1 = "A" (seq 1): điều kiện seq giữ lại "C" (seq 2).
+        submitWithCopy(survey, user, """
+                {"q1": {"value": "A", "seq": 1}}""")
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.answers.q1.value").isEqualTo("C")
+                .jsonPath("$.answers.q1.seq").isEqualTo(2);
+    }
+
+    @Test
+    void submit_withAnInvalidCopy_isRejected_andTheResponseStaysEditable() {
+        String survey = createOpenSurvey("Bản sao sai");
+        String user = newUser();
+        start(survey, user).expectStatus().isOk();
+        answer(survey, user, "q1", "\"A\"", 1).expectStatus().isOk();
+
+        submitWithCopy(survey, user, """
+                {"q9": {"value": "A", "seq": 1}}""").expectStatus().isBadRequest();      // câu hỏi lạ
+        submitWithCopy(survey, user, """
+                {"q1": {"value": "Z", "seq": 2}}""").expectStatus().isBadRequest();      // không có lựa chọn Z
+        submitWithCopy(survey, user, """
+                {"q4": {"value": 3, "seq": 0}}""").expectStatus().isBadRequest();        // seq phải >= 1
+
+        // Bị từ chối trước khi khóa: vẫn lưu tiếp được.
+        answer(survey, user, "q1", "\"B\"", 2).expectStatus().isOk()
+                .expectBody().jsonPath("$.saved").isEqualTo(true);
+    }
+
+    @Test
     void submit_twice_isIdempotent_andCountedOnce_andLocksTheAnswers() {
         String survey = createOpenSurvey("Nộp hai lần");
         String user = newUser();

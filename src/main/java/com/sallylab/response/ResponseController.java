@@ -22,7 +22,7 @@ import java.util.regex.Pattern;
  * <pre>
  *  POST /surveys/{id}/responses                     bắt đầu làm / mở lại bài dở
  *  PUT  /surveys/{id}/responses/answers/{qid}       lưu MỘT câu, gọi mỗi khi người dùng chọn hoặc gõ xong
- *  POST /surveys/{id}/responses/submit              nộp bài
+ *  POST /surveys/{id}/responses/submit              nộp bài; body (không bắt buộc) là bản sao câu trả lời client giữ
  *  GET  /surveys/{id}/responses                     xem bài của mình
  * </pre>
  */
@@ -60,8 +60,9 @@ public class ResponseController {
     }
 
     @PostMapping("/surveys/{surveyId}/responses/submit")
-    public Mono<SurveyResponse> submit(@PathVariable String surveyId, @RequestHeader("X-User-Id") String userId) {
-        return Mono.defer(() -> responses.submit(surveyId, checkUser(userId)));
+    public Mono<SurveyResponse> submit(@PathVariable String surveyId, @RequestHeader("X-User-Id") String userId,
+                                       @RequestBody(required = false) SubmitRequest request) {
+        return Mono.defer(() -> responses.submit(surveyId, checkUser(userId), request));
     }
 
     private static String checkUser(String userId) {

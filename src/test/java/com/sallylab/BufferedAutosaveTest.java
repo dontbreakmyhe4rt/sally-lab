@@ -3,6 +3,8 @@ package com.sallylab;
 import com.sallylab.response.SurveyResponse;
 import org.junit.jupiter.api.Test;
 import org.springframework.data.domain.Range;
+import org.springframework.data.mongodb.core.query.Query;
+import org.springframework.data.mongodb.core.query.Update;
 import org.springframework.data.redis.connection.stream.Consumer;
 import org.springframework.data.redis.core.script.RedisScript;
 
@@ -13,6 +15,7 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
+import static org.springframework.data.mongodb.core.query.Criteria.where;
 
 /** #1 Gom ghi: câu trả lời đi qua Redis Stream, consumer ghi MongoDB theo lô. Chế độ mặc định là buffered. */
 class BufferedAutosaveTest extends IntegrationTestBase {
@@ -100,5 +103,43 @@ class BufferedAutosaveTest extends IntegrationTestBase {
                 .expectBody().jsonPath("$.saved").isEqualTo(false).jsonPath("$.currentSeq").isEqualTo(3);
         answer(survey, user, "q1", "\"B\"", 4).expectStatus().isOk()
                 .expectBody().jsonPath("$.saved").isEqualTo(true);
+    }
+
+    /**
+     * Khe hở của ghi đệm: câu đã báo "lưu thành công" nhưng mới nằm trên Redis, Redis mất dữ liệu trước khi consumer
+     * ghi xuống MongoDB. Giả lập: xóa câu q4 khỏi MongoDB và xóa bản nháp. Nộp không kèm bản sao thì thiếu câu bắt buộc;
+     * nộp kèm bản sao của client thì câu được bổ sung.
+     */
+    @Test
+    void answersLostWithRedis_areRecoveredFromTheClientsCopy_onSubmit() {
+        String survey = createOpenSurvey("Redis mất câu trả lời");
+        String user = newUser();
+        start(survey, user).expectStatus().isOk();
+        answer(survey, user, "q1", "\"B\"", 1).expectStatus().isOk();
+        answer(survey, user, "q4", "5", 1).expectStatus().isOk();   // 200: client tin là đã lưu
+        String responseId = SurveyResponse.idOf(survey, user);
+        // Chờ consumer ghi xong VÀ xóa bản ghi khỏi stream, để không có lần ghi nào đến sau bước giả lập bên dưới.
+        await().atMost(Duration.ofSeconds(10)).until(() -> {
+            SurveyResponse saved = mongo.findById(responseId, SurveyResponse.class).block();
+            boolean inMongo = saved.answersOrEmpty().containsKey("q1") && saved.answersOrEmpty().containsKey("q4");
+            boolean drained = redis.<String, String>opsForStream().range(STREAM, Range.unbounded())
+                    .filter(record -> responseId.equals(record.getValue().get("rid")))
+                    .hasElements().map(any -> !any).block();
+            return inMongo && drained;
+        });
+
+        // Redis mất dữ liệu trước khi q4 kịp xuống MongoDB.
+        mongo.updateFirst(new Query(where("_id").is(responseId)), new Update().unset("answers.q4"),
+                SurveyResponse.class).block();
+        redis.delete("draft:" + responseId).block();
+
+        submit(survey, user).expectStatus().isBadRequest();   // không có bản sao: thiếu q4
+
+        submitWithCopy(survey, user, """
+                {"q1": {"value": "B", "seq": 1}, "q4": {"value": 5, "seq": 1}}""")
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.status").isEqualTo("SUBMITTED")
+                .jsonPath("$.answers.q4.value").isEqualTo(5);
     }
 }

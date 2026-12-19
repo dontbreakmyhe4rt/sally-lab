@@ -63,6 +63,8 @@ export default function () {
   http.post(`${BASE}/surveys/${SURVEY}/responses`, null, { headers, tags: { name: 'start' } });
 
   // Trả lời từng câu như người thật: mỗi câu một request, có lúc đổi ý (seq tăng).
+  // Client giữ bản sao mọi câu trả lời (như trình duyệt giữ trên màn hình) để gửi kèm khi nộp.
+  const copy = {};
   for (const q of survey.json('questions')) {
     let value;
     if (q.type === 'SINGLE_CHOICE') value = q.options[Math.floor(Math.random() * q.options.length)];
@@ -72,11 +74,13 @@ export default function () {
 
     const res = track(http.put(`${BASE}/surveys/${SURVEY}/responses/answers/${q.id}`,
       JSON.stringify({ value, seq: 1 }), { headers, tags: { name: 'save-answer' } }));
+    copy[q.id] = { value, seq: 1 };   // kể cả khi bị 429: lúc nộp server sẽ bổ sung
     check(res, { 'lưu câu OK hoặc bị giới hạn': (r) => r.status === 200 || r.status === 429 });
     sleep(Math.random() * 2);   // thời gian người dùng đọc câu tiếp theo
   }
 
-  const submitted = track(http.post(`${BASE}/surveys/${SURVEY}/responses/submit`, null, { headers, tags: { name: 'submit' } }));
+  const submitted = track(http.post(`${BASE}/surveys/${SURVEY}/responses/submit`,
+    JSON.stringify({ answers: copy }), { headers, tags: { name: 'submit' } }));
 
   // Khảo sát có quà: bấm nhận ngay sau khi nộp. Không có quà thì API trả 404, bỏ qua.
   if (submitted.status === 200) {

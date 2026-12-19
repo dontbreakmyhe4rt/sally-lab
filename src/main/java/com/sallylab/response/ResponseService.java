@@ -18,6 +18,7 @@ import org.springframework.web.server.ResponseStatusException;
 import reactor.core.publisher.Mono;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 
@@ -177,22 +178,52 @@ public class ResponseService {
     /**
      * Nộp bài: IN_PROGRESS -> SUBMITTED bằng một câu findAndModify có điều kiện. Nộp lại (bấm 2 lần, mạng gửi lại)
      * trả về kết quả cũ, KHÔNG đếm thêm: chỉ request làm đổi trạng thái mới đếm.
+     *
+     * <p><b>Đối chiếu đầu-cuối:</b> client có thể gửi kèm bản sao câu trả lời nó đang giữ ({@link SubmitRequest}).
+     * Trước khi đổi trạng thái, các câu đó được ghi xuống MongoDB bằng CÙNG điều kiện seq như autosave: câu server chưa
+     * có (mất cùng Redis, request lưu bị 429/503 mà client chưa gửi lại) thì được bổ sung; câu server đã có bản mới hơn
+     * hoặc bằng thì giữ nguyên. Bản sao được kiểm tra hợp lệ TRƯỚC khi khóa bản nháp: sai thì 400, bài không bị khóa.
      */
-    public Mono<SurveyResponse> submit(String surveyId, String userId) {
-        return openSurvey(surveyId).flatMap(survey -> buffered
-                ? submitBuffered(survey, surveyId, userId)
-                : submitInMongo(survey, surveyId, userId));
+    public Mono<SurveyResponse> submit(String surveyId, String userId, SubmitRequest request) {
+        return openSurvey(surveyId).flatMap(survey -> {
+            List<AnswerUpdate> fromClient = clientCopy(survey, SurveyResponse.idOf(surveyId, userId), request);
+            return buffered
+                    ? submitBuffered(survey, surveyId, userId, fromClient)
+                    : writes.applyAll(fromClient).then(submitInMongo(survey, surveyId, userId));
+        });
+    }
+
+    /** Kiểm tra và chuẩn hóa bản sao của client giống hệt lúc autosave. Câu hỏi lạ, giá trị sai, seq &lt; 1: 400. */
+    private static List<AnswerUpdate> clientCopy(Survey survey, String responseId, SubmitRequest request) {
+        if (request == null) {
+            return List.of();
+        }
+        Instant now = Instant.now();
+        List<AnswerUpdate> updates = new ArrayList<>();
+        request.answersOrEmpty().forEach((questionId, answer) -> {
+            // Chỉ nhận mã câu hỏi có trong định nghĩa khảo sát: mã này được ghép vào đường dẫn trường MongoDB.
+            Question question = survey.question(questionId).orElseThrow(() ->
+                    new ResponseStatusException(HttpStatus.BAD_REQUEST, "Không có câu hỏi " + questionId));
+            if (answer == null || answer.value() == null || answer.value().isNull() || answer.seq() < 1) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                        "Câu " + questionId + ": cần value và seq >= 1");
+            }
+            Object value = AnswerValidator.normalize(question, answer.value());
+            updates.add(new AnswerUpdate(responseId, questionId, value, answer.seq(), now));
+        });
+        return updates;
     }
 
     /**
-     * buffered: (1) khóa bản nháp, từ đây mọi lần lưu câu bị từ chối; (2) đẩy HẾT câu trong bản nháp xuống MongoDB,
-     * không chờ consumer; (3) đổi trạng thái trên MongoDB như chế độ direct. Lỗi ở bất kỳ bước nào (thiếu câu bắt buộc,
-     * MongoDB lỗi) thì mở khóa để người dùng sửa tiếp.
+     * buffered: (1) khóa bản nháp, từ đây mọi lần lưu câu bị từ chối; (2) đẩy HẾT câu trong bản nháp, cùng bản sao
+     * của client, xuống MongoDB, không chờ consumer; (3) đổi trạng thái trên MongoDB như chế độ direct. Lỗi ở bất kỳ
+     * bước nào (thiếu câu bắt buộc, MongoDB lỗi) thì mở khóa để người dùng sửa tiếp.
      *
      * <p>Bản ghi của bài này còn nằm trong stream sẽ được consumer ghi sau, nhưng điều kiện {@code IN_PROGRESS} làm chúng
      * khớp 0 document: không sửa được bài đã nộp. Chúng cũng đã được bước (2) ghi rồi.
      */
-    private Mono<SurveyResponse> submitBuffered(Survey survey, String surveyId, String userId) {
+    private Mono<SurveyResponse> submitBuffered(Survey survey, String surveyId, String userId,
+                                                List<AnswerUpdate> fromClient) {
         String id = SurveyResponse.idOf(surveyId, userId);
         return draft.freeze(id)
                 .flatMap(code -> code == -1
@@ -207,8 +238,13 @@ public class ResponseService {
                     if (code == -1) {
                         return findInMongo(surveyId, userId);   // chưa bắt đầu: 404 như chế độ direct
                     }
+                    // Bản nháp và bản sao của client chung MỘT bulkWrite; trùng câu thì giữ seq lớn hơn.
                     return draft.answers(id)
-                            .flatMap(writes::applyAll)
+                            .flatMap(drafts -> {
+                                List<AnswerUpdate> all = new ArrayList<>(drafts);
+                                all.addAll(fromClient);
+                                return writes.applyAll(all);
+                            })
                             .then(submitInMongo(survey, surveyId, userId))
                             .flatMap(submitted -> draft.markSubmitted(id).thenReturn(submitted))
                             .onErrorResume(e -> draft.unfreeze(id).then(Mono.error(e)));

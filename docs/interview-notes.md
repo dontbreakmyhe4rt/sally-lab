@@ -85,6 +85,34 @@ document. Lỗi ở bước nào (thiếu câu bắt buộc, MongoDB lỗi) thì
 Lưu câu trả lời tự chuyển sang ghi thẳng MongoDB. An toàn vì điều kiện `seq` nằm trong câu update của MongoDB: Redis trở
 lại, bản ghi cũ trong stream hay bản nháp cũ có seq nhỏ hơn đều không đè được câu đã ghi thẳng.
 
+### 4e. Vậy gom ghi có đảm bảo không mất dữ liệu không?
+
+Không tuyệt đối, và phải nói thẳng: server trả 200 khi câu mới nằm trên Redis. Nếu Redis mất dữ liệu trước khi consumer
+ghi xuống MongoDB thì câu đó mất:
+- Redis chết, AOF `everysec`: mất tối đa ~1 giây ghi.
+- Master chết, chuyển sang replica (sao chép bất đồng bộ): mất phần replica chưa nhận.
+
+Các trường hợp khác đều đã chặn: consumer chết (giao lại), ghi lặp (điều kiện seq), MongoDB sập lâu (dead-letter, và
+nộp bài vẫn đẩy từ bản nháp), bị 429/503 (server không báo thành công).
+
+**Cách bịt: đối chiếu đầu-cuối (end-to-end).** Trình duyệt luôn giữ đủ câu trả lời trên màn hình. Khi nộp, client gửi
+kèm bản sao `{qid: {value, seq}}`. Server kiểm tra hợp lệ như autosave, rồi ghi chung một bulkWrite với bản nháp bằng
+CÙNG điều kiện seq:
+- Câu server chưa có: được bổ sung.
+- Câu server có bản mới hơn hoặc bằng (tab cũ, client lạc hậu): giữ nguyên.
+- Bản sao sai: 400 trước khi khóa bài, người dùng sửa tiếp được.
+
+Vì sao không chỉ bật `appendfsync always` hay `WAIT`? `always` làm mỗi lần ghi chờ đĩa, mất phần lớn lợi ích của Redis;
+`WAIT` chỉ giảm rủi ro khi chuyển sang replica, không loại bỏ được (Redis không đồng thuận như `w:majority`). Đối chiếu
+đầu-cuối thì rẻ (thêm một body khi nộp) và đúng cả khi lỗi nằm ở chỗ không ngờ tới. Đây là lập luận "end-to-end
+argument": đảm bảo cuối cùng phải đặt ở hai đầu, các tầng giữa chỉ để nhanh.
+
+Còn một khe nhỏ: người dùng đóng trình duyệt **trước khi nộp** và Redis mất dữ liệu cùng lúc, thì lần sau mở lại thấy
+câu đó trống và phải chọn lại. Với khảo sát là chấp nhận được. Dữ liệu tiền thì không dùng ghi đệm, ghi thẳng DB.
+
+> "Ghi đệm đánh đổi cửa sổ ~1 giây trên Redis để lấy TPS. Tôi bịt bằng đối chiếu đầu-cuối: client gửi bản sao khi nộp,
+> server bổ sung bằng cùng điều kiện seq, nên bài đã nộp không thiếu câu dù Redis mất gì."
+
 ## 5. Request đến sai thứ tự thì sao?
 
 Người dùng chọn A rồi đổi sang B, nhưng request B tới trước. Không xử lý thì A (cũ) đè B (mới).

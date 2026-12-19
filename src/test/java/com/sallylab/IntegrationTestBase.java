@@ -94,6 +94,18 @@ public abstract class IntegrationTestBase {
         return web.post().uri("/surveys/{id}/responses/submit", surveyId).header("X-User-Id", userId).exchange();
     }
 
+    /**
+     * Nộp bài kèm bản sao câu trả lời client đang giữ.
+     *
+     * @param answersJson nội dung của trường {@code answers}, ví dụ {@code {"q4": {"value": 5, "seq": 1}}}
+     */
+    protected WebTestClient.ResponseSpec submitWithCopy(String surveyId, String userId, String answersJson) {
+        return web.post().uri("/surveys/{id}/responses/submit", surveyId).header("X-User-Id", userId)
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue("{\"answers\": " + answersJson + "}")
+                .exchange();
+    }
+
     /** Bắt đầu, trả lời hai câu bắt buộc, nộp bài. */
     protected void completeSurvey(String surveyId, String userId) {
         start(surveyId, userId).expectStatus().isOk();

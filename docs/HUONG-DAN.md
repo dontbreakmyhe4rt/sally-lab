@@ -1,6 +1,6 @@
 # Hướng dẫn đọc sally-lab (khoảng 2,5 giờ)
 
-36 file Java chính, 9 file test. Đọc theo thứ tự dưới đây; mỗi file có chú thích giải thích "vì sao" ngay trong code.
+37 file Java chính, 9 file test. Đọc theo thứ tự dưới đây; mỗi file có chú thích giải thích "vì sao" ngay trong code.
 
 ## 1. Năm ý cần nhớ
 
@@ -63,10 +63,13 @@ Test: `updatingSurvey_invalidatesBothCacheLayers_immediately`.
 3. `AnswerStreamConsumer`: đọc tối đa 500 bản ghi → gộp theo câu → `bulkWrite` không theo thứ tự → `XACK` + `XDEL`.
    `reclaim` mỗi 10 giây nhận lại bản ghi treo quá 30 giây; quá 10 lần thì chuyển sang `answers:dead`.
 4. `find`: MongoDB gộp với bản nháp.
-5. `submit`: khóa bản nháp → đẩy hết câu trong bản nháp xuống MongoDB → kiểm tra câu bắt buộc → `findAndModify`
-   `IN_PROGRESS → SUBMITTED` → đánh dấu bản nháp đã nộp. Lỗi thì mở khóa.
+5. `submit`: kiểm tra bản sao câu trả lời client gửi kèm (nếu có) → khóa bản nháp → đẩy hết câu trong bản nháp
+   **và bản sao của client** xuống MongoDB trong một `bulkWrite` → kiểm tra câu bắt buộc → `findAndModify`
+   `IN_PROGRESS → SUBMITTED` → đánh dấu bản nháp đã nộp. Lỗi thì mở khóa. Bản sao là đối chiếu đầu-cuối: Redis mất câu
+   đã báo "lưu thành công" thì câu đó vẫn có ở client và được bổ sung khi nộp.
 
-Chế độ `direct`: bước 2 là một `updateFirst` có điều kiện trên MongoDB, không có bước 3, 4; bước 5 bỏ phần bản nháp.
+Chế độ `direct`: bước 2 là một `updateFirst` có điều kiện trên MongoDB, không có bước 3, 4; bước 5 bỏ phần bản nháp
+(vẫn ghi bản sao của client, có ích khi request lưu bị 429/503 mà client chưa gửi lại).
 
 Test: `ResponseFlowTest` (buffered), `DirectResponseFlowTest` (direct, cùng các test), `BufferedAutosaveTest`.
 
@@ -129,6 +132,8 @@ Test: `RateLimitTest`.
 | Script `SAVE` trong `AnswerDraft`: bỏ dòng `if current >= ...` | `ResponseFlowTest.autosave_outOfOrderRequests_...` |
 | `AnswerStreamConsumer#process`: XACK trước khi `applyAll` | Không test nào đỏ. Vì sao vẫn sai? (consumer chết sau XACK là mất câu) |
 | `ResponseService#submitBuffered`: bỏ bước đẩy bản nháp | `submit_twice_...` có thể đỏ (thiếu câu bắt buộc nếu consumer chưa kịp ghi) |
+| `ResponseService#submitBuffered`: chỉ đẩy bản nháp, bỏ `fromClient` | `answersLostWithRedis_areRecoveredFromTheClientsCopy_onSubmit`, `submit_withTheClientsCopy_...` |
+| `ResponseService#clientCopy`: bỏ kiểm tra `survey.question(...)` | `submit_withAnInvalidCopy_...` (và tệ hơn: mã câu lạ được ghép vào đường dẫn trường MongoDB) |
 | Script `CLAIM` trong `RewardService`: tách thành GET rồi DECR bằng hai lệnh riêng | `manyConcurrentClaims_...` (có lúc phát quá 5 suất) |
 | `RewardService#initialize`: đặt còn lại = số suất (không trừ người đã trúng) | `whenRedisLosesTheQuota_...` |
 | `ResponseService#start`: luôn gọi `counter.started` (bỏ kiểm tra `getUpsertedId`) | `manyConcurrentStarts_...` (đếm 20 thay vì 1) |
