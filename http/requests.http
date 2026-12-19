@@ -1,8 +1,8 @@
-### 1. Tạo khảo sát (quản trị)
+### 1. Tạo khảo sát (quản trị). Bài thi có giới hạn thời gian: mỗi người làm trong timeLimitSeconds (30 phút).
 POST http://localhost:8080/admin/surveys
 Content-Type: application/json
 
-{"title": "Khảo sát mức độ hài lòng", "questions": [
+{"title": "Khảo sát mức độ hài lòng", "timeLimitSeconds": 1800, "questions": [
   {"id": "q1", "type": "SINGLE_CHOICE", "text": "Bạn hài lòng không?", "required": true, "options": ["Có", "Bình thường", "Không"]},
   {"id": "q2", "type": "MULTI_CHOICE", "text": "Bạn thích gì?", "required": false, "options": ["Giao diện", "Tốc độ", "Hỗ trợ"]},
   {"id": "q3", "type": "TEXT", "text": "Góp ý thêm", "required": false},
@@ -11,14 +11,20 @@ Content-Type: application/json
 
 > {% client.global.set("surveyId", response.body.id); %}
 
-### 2. Mở khảo sát (nạp sẵn cache). Từ đây nội dung bất biến: PUT /admin/surveys/{id} trả 409.
+### 2. Mở khảo sát (nạp sẵn cache), đặt hạn chót của đợt thi. Từ đây cả khảo sát bất biến: PUT /admin/surveys/{id}
+# và mở lại đều trả 409. Body {} thì hạn chót = bây giờ + sally.exam.default-window (24 giờ). Muốn đặt giờ cụ thể:
+# {"closesAt": "<thời điểm ISO-8601, ví dụ 2026-12-20T10:00:00Z>"}, phải trong vòng sally.exam.max-window (30 ngày).
 POST http://localhost:8080/admin/surveys/{{surveyId}}/open
+Content-Type: application/json
+
+{}
 
 ### 3. Người dùng mở form (đọc qua cache)
 GET http://localhost:8080/surveys/{{surveyId}}
 X-User-Id: alice
 
-### 4. Bắt đầu làm
+### 4. Bắt đầu làm. Trả về deadline = min(bây giờ + timeLimitSeconds, closesAt), tính theo giờ server. Gọi lại không
+# làm đồng hồ chạy lại. Quá deadline + grace (30 giây): lưu câu trả 409, job tự nộp bài.
 POST http://localhost:8080/surveys/{{surveyId}}/responses
 X-User-Id: alice
 
@@ -43,11 +49,11 @@ Content-Type: application/json
 
 {"value": 1, "seq": 1}
 
-### 8. Nộp bài (gọi lại lần nữa vẫn OK, trả lại kết quả cũ).
+### 8. Nộp bài (gọi lại lần nữa vẫn OK, trả lại kết quả cũ). Không bị rate limit. Hết giờ thì client tự gọi.
 # Body không bắt buộc: bản sao câu trả lời client đang giữ, mỗi câu kèm seq cuối. Server bổ sung câu còn thiếu
 # (mất cùng Redis, bị 429/503), câu nào server đã có bản mới hơn hoặc bằng thì giữ nguyên.
 POST http://localhost:8080/surveys/{{surveyId}}/responses/submit
 X-User-Id: alice
 Content-Type: application/json
 
-{"answers": {"q1": {"value": "B", "seq": 2}, "q4": {"value": 1, "seq": 1}}}
+{"answers": {"q1": {"value": "Không", "seq": 2}, "q4": {"value": 1, "seq": 1}}}

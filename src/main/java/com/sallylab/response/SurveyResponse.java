@@ -25,11 +25,16 @@ import java.util.Map;
  * Hàng chục nghìn người ghi cùng lúc nhưng mỗi người ghi document CỦA MÌNH, nên không tranh chấp nhau. Khác hẳn
  * bộ đếm (mọi người cùng tăng MỘT con số): cái đó phải tách sang Redis (xem branch {@code full-features}).
  * Khi cần chia shard, khóa shard nên là {@code _id} dạng hashed: các bài làm rải đều trên các shard.
+ *
+ * @param deadline hạn nộp của người này, tính theo giờ SERVER lúc bắt đầu ({@link com.sallylab.survey.Survey#deadlineFor}).
+ *                 Ghi bằng {@code $setOnInsert}: bấm "bắt đầu" lại không làm đồng hồ chạy lại từ đầu.
  */
 @Document("responses")
 @CompoundIndex(name = "survey_status", def = "{'surveyId': 1, 'status': 1}")
+@CompoundIndex(name = "status_deadline", def = "{'status': 1, 'deadline': 1}")   // job tự nộp tìm bài quá hạn
 public record SurveyResponse(@Id String id, String surveyId, String userId, ResponseStatus status,
-                             Map<String, Answer> answers, Instant startedAt, Instant updatedAt, Instant submittedAt) {
+                             Map<String, Answer> answers, Instant startedAt, Instant updatedAt, Instant submittedAt,
+                             Instant deadline) {
 
     public static String idOf(String surveyId, String userId) {
         return surveyId + ":" + userId;

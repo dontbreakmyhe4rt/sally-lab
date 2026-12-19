@@ -37,23 +37,25 @@ Dữ liệu **nhỏ, đọc cực nhiều, ai đọc cũng như nhau, và bất 
   - MongoDB tạm lỗi thì instance mới vẫn có định nghĩa khảo sát để phục vụ.
   Redis chỉ được đọc khi Caffeine trượt: mỗi instance vài lần mỗi 5 giây, nên **không thành hot key**.
 - **Chỉ admin ghi Redis, đường đọc không ghi.** Nếu đường đọc ghi lại bản vừa đọc từ MongoDB: request A đọc bản OPEN,
-  admin đóng và ghi bản CLOSED, rồi A ghi đè bản OPEN cũ lên, Redis giữ bản sai tới hết TTL. Một bên ghi thì hết đua.
-  Thêm nữa, script Lua chỉ ghi khi `version` mới hơn bản đang có, nên lệnh mở và đóng sát nhau đến Redis sai thứ tự
-  cũng không sao. Redis mất key thì đọc MongoDB, chậm hơn chứ không sai.
+  admin đóng và xóa bản trên Redis, rồi A ghi lại bản OPEN cũ, Redis giữ bản sai tới hết TTL. Một bên ghi thì hết đua.
+  Redis mất key thì đọc MongoDB, chậm hơn chứ không sai.
 - **Phần khó của cache là xóa, không phải số tầng.** Thay vì Pub/Sub và xóa hai lần, tôi loại bỏ vấn đề: nội dung chỉ sửa
   được lúc DRAFT, đã mở thì 409 (muốn đổi thì tạo khảo sát mới). Cũng đúng nghiệp vụ: đổi câu hỏi khi đã có người trả
   lời làm lệch kết quả.
-- **Thứ còn đổi là trạng thái (mở/đóng):** instance xử lý request quản trị bỏ cache ngay; instance khác thấy trễ tối đa
-  5 giây. Một bản cache mang trạng thái OPEN luôn có nội dung đúng, nên điều tệ nhất là nhận thêm câu trả lời vài giây
-  sau khi đóng. Cần đóng đúng từng mili giây thì lưu hạn chót `closesAt` (bất biến) để mỗi instance tự so đồng hồ.
+- **Trạng thái mở/đóng cũng không cần ghi:** bài thi có hạn chót `closesAt`, đặt một lần lúc mở. "Đang mở" suy ra từ đồng
+  hồ (`status == OPEN && now < closesAt`), nên cả document bất biến: ghi Redis một lần bằng `SET`, TTL tới `closesAt`
+  + 1 ngày, **không cần so version**. Đóng tay chỉ dành cho khẩn cấp: xóa key Redis, instance khác thấy trễ tối đa 5 giây,
+  và hạn nộp của mọi bài đã bị rút về lúc đóng nên vài giây trễ đó vô hại.
+- **Vì sao TTL Redis dài như vậy:** đường đọc không ghi lại Redis, nên key hết hạn giữa đợt thi thì mọi instance mới lại dồn
+  vào MongoDB. TTL ở đây chỉ để dọn rác, không để làm mới dữ liệu; vì vậy nó đi theo vòng đời khảo sát.
 
-> "Dữ liệu bất biến nên tôi ghi vào Redis ngay lúc phát hành, không cần cơ chế xóa cache. Chỉ admin ghi, và chỉ ghi
-> version mới hơn. Hot path dừng ở cache trong JVM, Redis chỉ đỡ instance mới và lúc MongoDB gặp sự cố. Phần khó của cache
-> là xóa, và tôi bỏ được nó bằng cách cho dữ liệu bất biến."
+> "Dữ liệu bất biến nên tôi ghi vào Redis một lần lúc phát hành, không cần xóa cache, không cần so version: trạng thái
+> mở/đóng suy ra từ hạn chót. Hot path dừng ở cache trong JVM, Redis chỉ đỡ instance mới và lúc MongoDB gặp sự cố. Phần
+> khó của cache là xóa, và tôi bỏ được nó bằng cách cho dữ liệu bất biến."
 
 **Tổ chức trong code:** phần dễ sai nhất (gộp tải cùng key, cache cả kết quả rỗng, không cache lỗi, `suppressCancel`)
 tách thành một helper nhỏ `LocalCache`, có test riêng và metrics `cache.gets{cache=surveys, result=hit|miss}`. Không
-dựng cả bean quản lý cache vì chỉ có 2 cache; cờ "hết suất" chỉ cần một `Cache<String, Boolean>` thường của Caffeine.
+dựng cả bean quản lý cache vì chỉ có một, hai cache.
 Không dùng `@Cacheable` vì với Mono, gộp tải và kết quả rỗng nằm khuất trong proxy, khó thấy và khó test.
 
 Phân biệt với phía ghi: cache trong JVM chỉ giải bài toán **đọc**. Câu trả lời của người dùng thì cần chỗ dùng chung và
@@ -142,7 +144,8 @@ Vì sao không chỉ bật `appendfsync always` hay `WAIT`? `always` làm mỗi 
 argument": đảm bảo cuối cùng phải đặt ở hai đầu, các tầng giữa chỉ để nhanh.
 
 Còn một khe nhỏ: người dùng đóng trình duyệt **trước khi nộp** và Redis mất dữ liệu cùng lúc, thì lần sau mở lại thấy
-câu đó trống và phải chọn lại. Với khảo sát là chấp nhận được. Dữ liệu tiền thì không dùng ghi đệm, ghi thẳng DB.
+câu đó trống và phải chọn lại; không quay lại thì job nộp hộ lúc hết giờ, thiếu câu đó. Với khảo sát là chấp nhận được.
+Bài thi quan trọng thì client lưu bản sao vào localStorage để mở lại vẫn còn; dữ liệu tiền thì không dùng ghi đệm.
 
 > "Ghi đệm đánh đổi cửa sổ ~1 giây trên Redis để lấy TPS. Tôi bịt bằng đối chiếu đầu-cuối: client gửi bản sao khi nộp,
 > server bổ sung bằng cùng điều kiện seq, nên bài đã nộp không thiếu câu dù Redis mất gì."
@@ -274,13 +277,37 @@ request ─► LoadSheddingFilter (đếm trong JVM, rẻ nhất) ─► RateLim
 
 Nguyên tắc: **lớp rẻ chặn trước**. Không tốn một lệnh Redis cho request mà instance đằng nào cũng sẽ từ chối.
 
+## 17. Bài thi có giới hạn thời gian (30 phút, 1 giờ): thiết kế thế nào?
+
+- **Hạn nộp riêng mỗi bài, theo giờ server:** `deadline = min(startedAt + timeLimit, closesAt)`, ghi bằng `$setOnInsert`
+  lúc bắt đầu. Không tin đồng hồ client; tải lại trang không làm đồng hồ chạy lại. API trả `deadline` để giao diện tự
+  đếm ngược.
+- **Chặn ghi ngay trong lệnh ghi:** buffered thì script Lua so `_deadline` trong bản nháp cùng lúc với trạng thái và seq;
+  direct thì điều kiện `deadline > now − grace` nằm trong câu update. Không có khoảng hở giữa kiểm tra và ghi.
+- **Grace (30 giây):** request gửi trước giờ nhưng đến muộn vì mạng vẫn được nhận. Không có nó, câu cuối thí sinh chọn
+  sát giờ bị mất. Câu đã được Redis nhận trước giờ thì consumer ghi xuống lúc nào cũng được: điều kiện hạn nộp chỉ áp
+  cho câu đến thẳng từ client.
+- **Hết giờ thì nộp những gì có:** không đòi đủ câu bắt buộc. Client tự nộp kèm bản sao; người bỏ dở (đóng tab, mất mạng)
+  thì job `AutoSubmitter` nộp hộ sau grace. Mọi instance cùng chạy job, không khóa phân tán: đổi trạng thái là update có
+  điều kiện `IN_PROGRESS`, hai bên nộp cùng bài thì một bên thắng.
+- **Đỉnh tải thật là lúc hết giờ, và biết trước:** 10.000 người thi cùng ca thì đúng giờ cả ca nộp trong vài giây.
+  - nhận nộp tới `deadline + grace`, nên tải trải ra 30 giây (~330 lượt/giây thay vì 10.000 trong một giây);
+  - quá tải thì 503 + `Retry-After`, client thử lại trong grace; job nộp hộ phần sót;
+  - **nộp bài không bị rate limit**: sát giờ người dùng lưu liên tục, hết token đúng lúc nộp là mất bài;
+  - biết trước giờ cao điểm nên tăng số instance trước giờ kết thúc ca.
+
+> "Bài thi có hạn chót cố định nên trạng thái suy ra từ đồng hồ; bản cache bất biến hoàn toàn. Mỗi bài có `deadline` riêng
+> theo giờ server, kiểm tra ngay trong script Lua và trong điều kiện update, kèm grace cho độ trễ mạng. Đỉnh tải thật là
+> lúc hết giờ: tôi trải nó ra trong grace, trả 503 kèm Retry-After để client thử lại, có job nộp hộ người bỏ dở, và không
+> để rate limit chặn việc nộp bài."
+
 ---
 
 ## Câu chốt 30 giây
 
 > "Tôi không coi tải cao là một bài toán chung. Tôi tách theo hình dạng của tải: đọc dồn vào một chỗ thì cache trong
 > JVM, gộp tải, và cho dữ liệu bất biến để khỏi phải xóa cache; ghi nhiều thì gom thành lô qua Redis Stream, mỗi lệnh có
-> điều kiện seq nên ghi lại không sai; nhiều người tranh một con số như bộ đếm hay số suất quà thì đưa lên Redis, xử lý
+> điều kiện seq nên ghi lại không sai; bài thi hết giờ thì cả ca nộp cùng lúc, nên tôi trải đỉnh đó ra bằng khoảng grace; nhiều người tranh một con số như bộ đếm hay số suất quà thì đưa lên Redis, xử lý
 > nguyên khối bằng Lua. Và khi tải vượt sức chịu, hệ thống chủ động từ chối sớm thay vì phục vụ chậm cho tất cả. Mỗi chỗ
 > tôi đều chọn rõ cái gì được phép mất: câu trả lời thì không, vài lượt đếm thì được, suất quà thì thà phát thiếu chứ
 > không phát thừa."

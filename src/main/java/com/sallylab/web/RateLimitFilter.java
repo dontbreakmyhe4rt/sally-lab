@@ -18,7 +18,7 @@ import reactor.core.publisher.Mono;
 import java.util.List;
 
 /**
- * Giới hạn tốc độ GHI của MỖI người dùng (token bucket trên Redis), cho các API POST/PUT dưới {@code /surveys/}.
+ * Giới hạn tốc độ GHI của MỖI người dùng (token bucket trên Redis), cho các API POST/PUT dưới {@code /surveys/}, trừ nộp bài.
  *
  * <h2>Vì sao cần</h2>
  * Một người thật chọn đáp án vài lần mỗi giây là cùng. Script hay bot gửi hàng nghìn lần mỗi giây làm sai số liệu
@@ -93,10 +93,17 @@ public class RateLimitFilter implements WebFilter, Ordered {
                 .flatMap(waitMillis -> waitMillis == 0 ? chain.filter(exchange) : reject(exchange, waitMillis));
     }
 
+    /**
+     * POST/PUT dưới {@code /surveys/}, TRỪ nộp bài: sát giờ người dùng lưu liên tục và có thể hết token đúng lúc client tự
+     * nộp. Chặn nộp bài lúc đó là mất bài; nộp bài đã idempotent và chỉ đổi trạng thái được một lần, nên không cần
+     * giới hạn. Đợt nộp dồn lúc hết giờ do LoadSheddingFilter (503 + client thử lại trong grace) lo.
+     */
     private static boolean isLimitedWrite(ServerWebExchange exchange) {
         HttpMethod method = exchange.getRequest().getMethod();
+        String path = exchange.getRequest().getPath().value();
         return (HttpMethod.POST.equals(method) || HttpMethod.PUT.equals(method))
-                && exchange.getRequest().getPath().value().startsWith("/surveys/");
+                && path.startsWith("/surveys/")
+                && !path.endsWith("/submit");
     }
 
     private static Mono<Void> reject(ServerWebExchange exchange, long waitMillis) {

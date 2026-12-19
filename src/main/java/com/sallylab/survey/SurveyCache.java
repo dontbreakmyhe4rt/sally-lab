@@ -10,12 +10,11 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.data.mongodb.core.ReactiveMongoTemplate;
 import org.springframework.data.redis.core.ReactiveStringRedisTemplate;
-import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.stereotype.Component;
 import reactor.core.publisher.Mono;
 
 import java.time.Duration;
-import java.util.List;
+import java.time.Instant;
 
 /**
  * Cache định nghĩa khảo sát:
@@ -23,12 +22,15 @@ import java.util.List;
  * <pre>
  *  get(id) ─► Caffeine ({@link LocalCache}, 5 giây) ─miss─► Redis survey:{id} ─miss─► MongoDB
  *                                                                              ▲
- *  mở / đóng khảo sát (admin) ── ghi MongoDB xong ── ghi bản mới vào Redis ────┘  (chỉ admin ghi, chỉ ghi version mới hơn)
+ *  mở khảo sát (admin) ── ghi MongoDB xong ── SET một lần, sống tới closesAt + 1 ngày ┘  (chỉ admin ghi)
  * </pre>
  *
+ * <h2>Bản cache BẤT BIẾN</h2>
+ * Khi đã mở, cả document không đổi: nội dung chỉ sửa được lúc DRAFT ({@link SurveyAdminService#update}), hạn chót
+ * {@code closesAt} đặt một lần lúc mở. "Đang mở" suy ra từ đồng hồ ({@link Survey#isOpenAt}): hết giờ thì tự đóng, không
+ * cần ghi gì. Vì vậy ghi Redis MỘT lần lúc mở là đúng mãi: không cần xóa cache, không cần so version.
+ *
  * <h2>Vì sao ghi Redis ngay lúc phát hành, không đợi request đầu tiên</h2>
- * Nội dung khảo sát BẤT BIẾN khi đã mở ({@link SurveyAdminService#update} chỉ sửa được lúc DRAFT), nên ghi một lần lúc mở
- * là đúng mãi, không cần cơ chế xóa cache. Lợi ích:
  * <ul>
  *   <li>Instance mới (autoscale đúng lúc cao điểm, deploy lại) nạp từ Redis, không dồn tải vào MongoDB đang bận ghi.</li>
  *   <li>MongoDB tạm lỗi thì instance mới khởi động vẫn có định nghĩa khảo sát để phục vụ.</li>
@@ -40,23 +42,20 @@ import java.util.List;
  *
  * <h2>Vì sao CHỈ admin ghi Redis, đường đọc không ghi</h2>
  * Nếu đường đọc ghi bản vừa đọc từ MongoDB vào Redis: một request đọc bản OPEN, admin đóng khảo sát và ghi bản CLOSED,
- * rồi request kia ghi đè bản OPEN cũ lên, Redis giữ bản sai tới hết TTL (rất dài). Chỉ một bên ghi thì không có cuộc đua
- * đó. Redis mất key (Redis mất dữ liệu, chưa kịp ghi lúc mở) thì đọc MongoDB, chậm hơn một chút nhưng vẫn đúng.
+ * rồi request kia ghi đè bản OPEN cũ lên, Redis giữ bản sai tới hết TTL. Chỉ một bên ghi thì không có cuộc đua đó. Redis
+ * mất key (Redis mất dữ liệu, chưa kịp ghi lúc mở, đã đóng tay) thì đọc MongoDB, chậm hơn một chút nhưng vẫn đúng.
  *
- * <h2>Chỉ ghi version mới hơn</h2>
- * Mỗi lần đổi trạng thái tăng {@code version}. Script {@code PUBLISH_IF_NEWER} so version trong Redis với bản sắp ghi,
- * nên hai lệnh mở và đóng sát nhau mà đến Redis sai thứ tự thì bản cũ cũng không đè được bản mới.
- *
- * <h2>Trạng thái còn đổi</h2>
- * Mở và đóng đổi {@code status}: instance xử lý request quản trị ghi Redis rồi bỏ bản Caffeine của mình ({@link #publish});
- * instance khác thấy sau tối đa TTL của Caffeine (5 giây). Một bản cache mang trạng thái OPEN luôn có nội dung đúng, vì
- * nội dung không đổi sau khi mở.
+ * <h2>Đóng tay (khẩn cấp)</h2>
+ * Ghi MongoDB rồi XÓA key trên Redis và bỏ bản Caffeine của instance này ({@link #unpublish}); instance khác thấy sau tối
+ * đa TTL của Caffeine (5 giây). Không so version nên còn một cuộc đua hiếm: lệnh mở và lệnh đóng sát nhau, lệnh SET của
+ * "mở" tới Redis SAU lệnh DEL của "đóng". Khi đó Redis giữ bản OPEN, nhưng thiệt hại có giới hạn: hạn nộp của mọi bài làm
+ * đã bị rút về lúc đóng ({@link SurveyAdminService#close}), và bản trên Redis tự hết hạn sau {@code closesAt}.
  *
  * <h2>Chống sự cố cache</h2>
  * <ul>
  *   <li><b>Stampede</b> và <b>penetration</b>: {@link LocalCache#get} gộp các lần tải cùng key và cache cả kết quả
  *       "không có" (chỉ trong Caffeine, không ghi Redis).</li>
- *   <li><b>Redis lỗi:</b> đọc thì chuyển sang MongoDB; ghi lúc mở/đóng thì chỉ log, không làm hỏng thao tác quản trị.</li>
+ *   <li><b>Redis lỗi:</b> đọc thì chuyển sang MongoDB; ghi lúc mở hay xóa lúc đóng thì chỉ log, không làm hỏng thao tác quản trị.</li>
  * </ul>
  */
 @Component
@@ -67,26 +66,10 @@ public class SurveyCache {
     /** Tên cache trong metrics ({@code cache.gets{cache=surveys}}). */
     static final String CACHE = "surveys";
 
-    /**
-     * Ghi bản khảo sát nếu Redis chưa có, hoặc có nhưng version nhỏ hơn. Trả 1 nếu đã ghi, 0 nếu bỏ qua (bản cũ hơn).
-     * KEYS[1] = survey:{id}; ARGV[1] = JSON; ARGV[2] = version; ARGV[3] = TTL (ms).
-     */
-    private static final RedisScript<Long> PUBLISH_IF_NEWER = RedisScript.of("""
-            local current = redis.call('GET', KEYS[1])
-            if current then
-              local ok, decoded = pcall(cjson.decode, current)
-              if ok and tonumber(decoded['version']) and tonumber(decoded['version']) >= tonumber(ARGV[2]) then
-                return 0
-              end
-            end
-            redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[3])
-            return 1
-            """, Long.class);
-
     private final ReactiveMongoTemplate mongo;
     private final ReactiveStringRedisTemplate redis;
     private final ObjectMapper json;
-    private final Duration redisTtl;
+    private final Duration redisTtlAfterClose;
     private final LocalCache<String, Survey> local;
 
     public SurveyCache(ReactiveMongoTemplate mongo, ReactiveStringRedisTemplate redis, ObjectMapper json,
@@ -94,7 +77,7 @@ public class SurveyCache {
         this.mongo = mongo;
         this.redis = redis;
         this.json = json;
-        this.redisTtl = props.surveyRedisTtl();
+        this.redisTtlAfterClose = props.surveyRedisTtlAfterClose();
         this.local = LocalCache.of(CACHE, props.surveyTtl(), props.surveyMaxSize(),
                 registry.getIfAvailable());
     }
@@ -110,24 +93,33 @@ public class SurveyCache {
     }
 
     /**
-     * Gọi SAU KHI đã ghi MongoDB, mỗi lần mở hoặc đóng khảo sát: ghi bản mới vào Redis (chỉ khi version mới hơn), rồi bỏ
-     * bản Caffeine của instance này để lần đọc sau thấy ngay. Redis lỗi thì chỉ log: MongoDB đã đúng, instance khác đọc
-     * MongoDB khi không thấy trên Redis.
+     * Gọi SAU KHI đã ghi MongoDB, lúc mở khảo sát: ghi bản đã mở vào Redis bằng một lệnh SET, sống tới {@code closesAt}
+     * cộng {@code survey-redis-ttl-after-close} rồi Redis tự dọn; sau đó bỏ bản Caffeine của instance này để lần đọc sau
+     * thấy ngay. Redis lỗi thì chỉ log: MongoDB đã đúng, instance khác đọc MongoDB khi không thấy trên Redis.
      */
     public Mono<Void> publish(Survey survey) {
         return Mono.fromCallable(() -> json.writeValueAsString(survey))
-                .flatMap(value -> redis.execute(PUBLISH_IF_NEWER, List.of(key(survey.id())),
-                        List.of(value, String.valueOf(survey.version()), String.valueOf(redisTtl.toMillis()))).next())
-                .doOnNext(written -> {
-                    if (written == 0) {
-                        log.info("Redis đã có bản mới hơn của khảo sát {} (version {}), bỏ qua", survey.id(), survey.version());
-                    }
-                })
+                .flatMap(value -> redis.opsForValue().set(key(survey.id()), value, redisTtl(survey)))
                 .onErrorResume(e -> {
                     log.warn("Không ghi được khảo sát {} vào Redis, instance khác sẽ đọc MongoDB: {}", survey.id(), e.toString());
                     return Mono.empty();
                 })
                 .then(Mono.<Void>fromRunnable(() -> local.evict(survey.id())));
+    }
+
+    /** Đóng tay: xóa bản trên Redis và bỏ bản Caffeine của instance này. Redis lỗi thì chỉ log (bản cũ tự hết hạn). */
+    public Mono<Void> unpublish(String id) {
+        return redis.delete(key(id))
+                .onErrorResume(e -> {
+                    log.warn("Không xóa được khảo sát {} trên Redis, bản cũ sống tới hết TTL: {}", id, e.toString());
+                    return Mono.empty();
+                })
+                .then(Mono.<Void>fromRunnable(() -> local.evict(id)));
+    }
+
+    private Duration redisTtl(Survey survey) {
+        Duration untilClose = survey.closesAt() == null ? Duration.ZERO : Duration.between(Instant.now(), survey.closesAt());
+        return (untilClose.isNegative() ? Duration.ZERO : untilClose).plus(redisTtlAfterClose);
     }
 
     /** Bỏ bản Caffeine của instance NÀY (ví dụ sau khi sửa bản nháp: bản nháp không nằm trên Redis). */

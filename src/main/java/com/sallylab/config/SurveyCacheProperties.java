@@ -9,8 +9,8 @@ import java.time.Duration;
  *
  * @param surveyTtl      Caffeine: các instance thấy việc mở/đóng trễ tối đa chừng này
  * @param surveyMaxSize  Caffeine: số khảo sát tối đa giữ trong mỗi instance
- * @param surveyRedisTtl bản khảo sát ghi vào Redis lúc mở/đóng sống bao lâu
+ * @param surveyRedisTtlAfterClose bản khảo sát trên Redis sống tới {@code closesAt} cộng thêm chừng này
  */
 @ConfigurationProperties(prefix = "sally.cache")
-public record SurveyCacheProperties(Duration surveyTtl, long surveyMaxSize, Duration surveyRedisTtl) {
+public record SurveyCacheProperties(Duration surveyTtl, long surveyMaxSize, Duration surveyRedisTtlAfterClose) {
 }

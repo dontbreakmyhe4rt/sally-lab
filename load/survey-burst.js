@@ -9,6 +9,8 @@
 // So sánh gom ghi: chạy với sally.autosave.mode=direct rồi =buffered, xem p99 của save-answer và số thao tác ghi của
 // MongoDB (mongostat, cột insert/update) ở hai lần chạy.
 // 429 (rate limit) và 503 (quá tải) là hệ thống TỰ BẢO VỆ, được đếm riêng, không tính là lỗi.
+// Kịch bản này là ĐẦU ca thi. Đỉnh tải thứ hai là CUỐI ca: cả ca nộp trong vài giây. Muốn thử, đổi stages thành một
+// đợt ngắn chỉ gọi submit, và xem 503 + Retry-After có trải tải ra trong khoảng grace (sally.exam.grace) không.
 import http from 'k6/http';
 import { check, sleep } from 'k6';
 import { Counter } from 'k6/metrics';

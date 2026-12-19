@@ -1,5 +1,9 @@
 # MongoDB và Redis do Testcontainers khởi động (xem IntegrationTestBase). Rút ngắn mọi mốc thời gian để test nhanh.
 sally:
+  exam:
+    # Đủ rộng để test "còn trong grace" không chập chờn trên máy chậm.
+    grace: 5s
+    auto-submit-interval-ms: 200
   autosave:
     idle-delay: 20ms
     reclaim-interval-ms: 200

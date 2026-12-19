@@ -1,6 +1,7 @@
 package com.sallylab.response;
 
 import com.sallylab.config.AutosaveProperties;
+import com.sallylab.config.ExamProperties;
 import com.sallylab.survey.Question;
 import com.sallylab.survey.Survey;
 import com.sallylab.survey.SurveyCache;
@@ -16,6 +17,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.web.server.ResponseStatusException;
 import reactor.core.publisher.Mono;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -41,6 +43,11 @@ import static org.springframework.data.mongodb.core.query.Criteria.where;
  *       bản nháp, ĐẨY HẾT câu trong bản nháp xuống MongoDB, rồi mới đổi trạng thái.</li>
  * </ul>
  * Cả hai chế độ chạy chung một bộ test hành vi (ResponseFlowTest và DirectResponseFlowTest).
+ *
+ * <h2>Bài thi có giới hạn thời gian</h2>
+ * Mỗi bài làm có {@code deadline} riêng, tính theo giờ SERVER lúc bắt đầu. Sau {@code deadline + grace}: lưu câu bị từ
+ * chối (409), bản sao của client lúc nộp không được ghi, nộp bài không cần đủ câu bắt buộc (hết giờ là phải nộp).
+ * Người bỏ dở thì {@link AutoSubmitter} nộp hộ. Grace dành cho request gửi trước giờ nhưng đến muộn vì mạng.
  */
 @Service
 public class ResponseService {
@@ -52,31 +59,35 @@ public class ResponseService {
     private final AnswerWrites writes;
     private final AnswerDraft draft;
     private final boolean buffered;
+    private final Duration grace;
 
     public ResponseService(ReactiveMongoTemplate mongo, SurveyCache surveys, AnswerWrites writes,
-                           AnswerDraft draft, AutosaveProperties props) {
+                           AnswerDraft draft, AutosaveProperties props, ExamProperties exam) {
         this.mongo = mongo;
         this.surveys = surveys;
         this.writes = writes;
         this.draft = draft;
         this.buffered = props.buffered();
+        this.grace = exam.grace();
     }
 
     /**
      * Bắt đầu làm (hoặc mở lại bài đang làm dở). Gọi lại bao nhiêu lần, từ bao nhiêu tab, cũng chỉ có một document:
-     * upsert với {@code $setOnInsert} chỉ ghi khi document chưa tồn tại.
+     * upsert với {@code $setOnInsert} chỉ ghi khi document chưa tồn tại. Hạn nộp cũng chỉ ghi lần đầu, nên mở lại bài
+     * không làm đồng hồ chạy lại. Trả về bài làm kèm {@code deadline} để giao diện tự đếm ngược.
      */
     public Mono<SurveyResponse> start(String surveyId, String userId) {
-        return openSurvey(surveyId).flatMap(survey -> {
+        Instant now = Instant.now();
+        return startableSurvey(surveyId, now).flatMap(survey -> {
             String id = SurveyResponse.idOf(surveyId, userId);
-            Instant now = Instant.now();
             Update update = new Update()
                     .setOnInsert("surveyId", surveyId)
                     .setOnInsert("userId", userId)
                     .setOnInsert("status", ResponseStatus.IN_PROGRESS)
                     .setOnInsert("answers", new HashMap<String, Object>())
                     .setOnInsert("startedAt", now)
-                    .setOnInsert("updatedAt", now);
+                    .setOnInsert("updatedAt", now)
+                    .setOnInsert("deadline", survey.deadlineFor(now));
             return mongo.upsert(byId(id), update, SurveyResponse.class)
                     .then(mongo.findById(id, SurveyResponse.class))
                     // buffered: tạo bản nháp nếu chưa có, rồi trả bài làm đã gộp bản nháp (mở lại bài dở).
@@ -98,6 +109,7 @@ public class ResponseService {
      * Lưu MỘT câu trả lời: một câu {@code $set answers.<qid>} có điều kiện, chỉ ghi khi:
      * <ol>
      *   <li>bài còn IN_PROGRESS (đã nộp thì không sửa được), và</li>
+     *   <li>chưa quá hạn nộp + grace, và</li>
      *   <li>seq của request LỚN HƠN seq đang lưu của câu đó (hoặc câu đó chưa có), để request cũ đến muộn không đè
      *       request mới.</li>
      * </ol>
@@ -110,15 +122,17 @@ public class ResponseService {
             Object value = AnswerValidator.normalize(question, request.value());
 
             String id = SurveyResponse.idOf(surveyId, userId);
-            AnswerUpdate update = new AnswerUpdate(id, questionId, value, request.seq(), Instant.now());
-            return buffered ? saveToDraft(update) : saveToMongo(update);
+            Instant now = Instant.now();
+            AnswerUpdate update = new AnswerUpdate(id, questionId, value, request.seq(), now);
+            Instant cutoff = now.minus(grace);
+            return buffered ? saveToDraft(update, cutoff) : saveToMongo(update, cutoff);
         });
     }
 
-    private Mono<SaveResult> saveToMongo(AnswerUpdate update) {
-        return writes.applyOne(update).flatMap(saved -> saved
+    private Mono<SaveResult> saveToMongo(AnswerUpdate update, Instant cutoff) {
+        return writes.applyOne(update, cutoff).flatMap(saved -> saved
                 ? Mono.just(new SaveResult(true, update.seq()))
-                : explainNotSaved(update.responseId(), update.questionId()));
+                : explainNotSaved(update.responseId(), update.questionId(), cutoff));
     }
 
     /**
@@ -129,18 +143,18 @@ public class ResponseService {
      * vì điều kiện seq nằm trong câu update của MongoDB: khi Redis trở lại, bản ghi cũ còn trong stream hay bản nháp cũ
      * có seq nhỏ hơn đều không đè được câu đã ghi thẳng.
      */
-    private Mono<SaveResult> saveToDraft(AnswerUpdate update) {
-        return trySaveToDraft(update)
+    private Mono<SaveResult> saveToDraft(AnswerUpdate update, Instant cutoff) {
+        return trySaveToDraft(update, cutoff)
                 .onErrorResume(e -> !(e instanceof ResponseStatusException), e -> {
                     log.warn("Không ghi được bản nháp trên Redis, ghi thẳng MongoDB: {}", e.toString());
-                    return saveToMongo(update);
+                    return saveToMongo(update, cutoff);
                 });
     }
 
-    private Mono<SaveResult> trySaveToDraft(AnswerUpdate update) {
-        return draft.save(update)
+    private Mono<SaveResult> trySaveToDraft(AnswerUpdate update, Instant cutoff) {
+        return draft.save(update, cutoff)
                 .flatMap(code -> code == AnswerDraft.NO_DRAFT
-                        ? rehydrateFromMongo(update.responseId()).then(draft.save(update))
+                        ? rehydrateFromMongo(update.responseId()).then(draft.save(update, cutoff))
                         : Mono.just(code))
                 .flatMap(code -> {
                     if (code == AnswerDraft.SAVED) {
@@ -152,6 +166,9 @@ public class ResponseService {
                     if (code == AnswerDraft.LOCKED) {
                         return Mono.error(new ResponseStatusException(HttpStatus.CONFLICT, "Bài đã nộp, không sửa được"));
                     }
+                    if (code == AnswerDraft.EXPIRED) {
+                        return Mono.error(expired());
+                    }
                     return Mono.just(new SaveResult(false, code));   // request cũ: code là seq đang lưu
                 });
     }
@@ -161,6 +178,10 @@ public class ResponseService {
         return mongo.findById(responseId, SurveyResponse.class)
                 .switchIfEmpty(Mono.error(ResponseService::notStarted))
                 .flatMap(draft::rehydrate);
+    }
+
+    private static ResponseStatusException expired() {
+        return new ResponseStatusException(HttpStatus.CONFLICT, "Đã hết giờ làm bài");
     }
 
     private static ResponseStatusException notStarted() {
@@ -176,14 +197,36 @@ public class ResponseService {
      * Trước khi đổi trạng thái, các câu đó được ghi xuống MongoDB bằng CÙNG điều kiện seq như autosave: câu server chưa
      * có (mất cùng Redis, request lưu bị 429/503 mà client chưa gửi lại) thì được bổ sung; câu server đã có bản mới hơn
      * hoặc bằng thì giữ nguyên. Bản sao được kiểm tra hợp lệ TRƯỚC khi khóa bản nháp: sai thì 400, bài không bị khóa.
+     *
+     * <p>Quá hạn nộp + grace thì bản sao không được ghi (điều kiện {@code deadline} trong câu update), bài vẫn được nộp
+     * với những câu server đã nhận trước giờ: giống hệt khi {@link AutoSubmitter} nộp hộ.
+     *
+     * <p>Không đòi khảo sát còn OPEN: đóng tay đã rút hạn nộp của mọi bài về lúc đóng, nên trong grace người làm vẫn tự
+     * nộp được kèm bản sao, quá grace thì chỉ nộp được những gì server đã nhận.
      */
     public Mono<SurveyResponse> submit(String surveyId, String userId, SubmitRequest request) {
-        return openSurvey(surveyId).flatMap(survey -> {
+        return survey(surveyId).flatMap(survey -> {
             List<AnswerUpdate> fromClient = clientCopy(survey, SurveyResponse.idOf(surveyId, userId), request);
-            return buffered
-                    ? submitBuffered(survey, surveyId, userId, fromClient)
-                    : writes.applyAll(fromClient).then(submitInMongo(survey, surveyId, userId));
+            return submitAnswers(survey.questions(), surveyId, userId, fromClient);
         });
+    }
+
+    /**
+     * Nộp hộ một bài đã quá hạn nộp + grace (người làm đóng tab, mất mạng). Không cần khảo sát còn mở, không có bản sao
+     * của client. Nhiều instance cùng chạy job có thể cùng nộp một bài: điều kiện {@code IN_PROGRESS} khi đổi trạng
+     * thái làm chỉ một bên thắng, bên kia nhận lại bài đã nộp.
+     */
+    public Mono<SurveyResponse> autoSubmit(SurveyResponse expired) {
+        // Không cần danh sách câu bắt buộc: bài đã quá hạn thì không kiểm tra câu bắt buộc.
+        return submitAnswers(List.of(), expired.surveyId(), expired.userId(), List.of());
+    }
+
+    private Mono<SurveyResponse> submitAnswers(List<Question> questions, String surveyId, String userId,
+                                               List<AnswerUpdate> fromClient) {
+        Instant cutoff = Instant.now().minus(grace);
+        return buffered
+                ? submitBuffered(questions, surveyId, userId, fromClient, cutoff)
+                : writes.applyAll(List.of(), fromClient, cutoff).then(submitInMongo(questions, surveyId, userId));
     }
 
     /** Kiểm tra và chuẩn hóa bản sao của client giống hệt lúc autosave. Câu hỏi lạ, giá trị sai, seq &lt; 1: 400. */
@@ -215,8 +258,8 @@ public class ResponseService {
      * <p>Bản ghi của bài này còn nằm trong stream sẽ được consumer ghi sau, nhưng điều kiện {@code IN_PROGRESS} làm chúng
      * khớp 0 document: không sửa được bài đã nộp. Chúng cũng đã được bước (2) ghi rồi.
      */
-    private Mono<SurveyResponse> submitBuffered(Survey survey, String surveyId, String userId,
-                                                List<AnswerUpdate> fromClient) {
+    private Mono<SurveyResponse> submitBuffered(List<Question> questions, String surveyId, String userId,
+                                                List<AnswerUpdate> fromClient, Instant cutoff) {
         String id = SurveyResponse.idOf(surveyId, userId);
         return draft.freeze(id)
                 .flatMap(code -> code == -1
@@ -231,25 +274,25 @@ public class ResponseService {
                     if (code == -1) {
                         return findInMongo(surveyId, userId);   // chưa bắt đầu: 404 như chế độ direct
                     }
-                    // Bản nháp và bản sao của client chung MỘT bulkWrite; trùng câu thì giữ seq lớn hơn.
+                    // Bản nháp và bản sao của client chung MỘT bulkWrite; trùng câu thì seq lớn hơn thắng. Bản nháp đã
+                    // được nhận trước giờ nên không xét hạn nộp; bản sao thì có.
                     return draft.answers(id)
-                            .flatMap(drafts -> {
-                                List<AnswerUpdate> all = new ArrayList<>(drafts);
-                                all.addAll(fromClient);
-                                return writes.applyAll(all);
-                            })
-                            .then(submitInMongo(survey, surveyId, userId))
+                            .flatMap(drafts -> writes.applyAll(drafts, fromClient, cutoff))
+                            .then(submitInMongo(questions, surveyId, userId))
                             .flatMap(submitted -> draft.markSubmitted(id).thenReturn(submitted))
                             .onErrorResume(e -> draft.unfreeze(id).then(Mono.error(e)));
                 });
     }
 
-    private Mono<SurveyResponse> submitInMongo(Survey survey, String surveyId, String userId) {
+    /** Đổi trạng thái. Còn trong giờ thì phải đủ câu bắt buộc; đã hết giờ thì nộp những gì đang có. */
+    private Mono<SurveyResponse> submitInMongo(List<Question> questions, String surveyId, String userId) {
         return findInMongo(surveyId, userId).flatMap(current -> {
             if (current.status() == ResponseStatus.SUBMITTED) {
                 return Mono.just(current);
             }
-            List<String> missing = survey.questions().stream()
+            Instant now = Instant.now();
+            boolean timeUp = current.deadline() != null && !now.isBefore(current.deadline());
+            List<String> missing = timeUp ? List.of() : questions.stream()
                     .filter(Question::required)
                     .map(Question::id)
                     .filter(qid -> !current.answersOrEmpty().containsKey(qid))
@@ -257,7 +300,6 @@ public class ResponseService {
             if (!missing.isEmpty()) {
                 return Mono.error(new ResponseStatusException(HttpStatus.BAD_REQUEST, "Chưa trả lời câu bắt buộc: " + missing));
             }
-            Instant now = Instant.now();
             Query inProgress = byId(current.id()).addCriteria(where("status").is(ResponseStatus.IN_PROGRESS));
             Update update = new Update().set("status", ResponseStatus.SUBMITTED).set("submittedAt", now).set("updatedAt", now);
             return mongo.findAndModify(inProgress, update, FindAndModifyOptions.options().returnNew(true), SurveyResponse.class)
@@ -269,12 +311,15 @@ public class ResponseService {
     // ------------------------------------------------------------------ hỗ trợ
 
     /** Đường hiếm: câu update khớp 0 document. Đọc lại để biết vì sao. */
-    private Mono<SaveResult> explainNotSaved(String id, String questionId) {
+    private Mono<SaveResult> explainNotSaved(String id, String questionId, Instant cutoff) {
         return mongo.findById(id, SurveyResponse.class)
                 .switchIfEmpty(Mono.error(ResponseService::notStarted))
                 .flatMap(response -> {
                     if (response.status() == ResponseStatus.SUBMITTED) {
                         return Mono.error(new ResponseStatusException(HttpStatus.CONFLICT, "Bài đã nộp, không sửa được"));
+                    }
+                    if (response.deadline() == null || !response.deadline().isAfter(cutoff)) {
+                        return Mono.error(expired());
                     }
                     SurveyResponse.Answer current = response.answersOrEmpty().get(questionId);
                     // Còn lại: request cũ đến muộn. Không phải lỗi: bỏ qua và cho client biết seq hiện tại.
@@ -282,12 +327,27 @@ public class ResponseService {
                 });
     }
 
+    /**
+     * Khảo sát còn nhận câu trả lời cho bài ĐANG làm: đã mở và chưa bị đóng tay. Không xét hạn chót của đợt thi ở đây:
+     * hạn nộp của từng bài (không bao giờ quá hạn chót) đã được kiểm tra khi ghi, kèm grace.
+     */
     private Mono<Survey> openSurvey(String surveyId) {
+        return survey(surveyId).flatMap(survey -> survey.isOpen()
+                ? Mono.just(survey)
+                : Mono.error(new ResponseStatusException(HttpStatus.CONFLICT, "Khảo sát không mở")));
+    }
+
+    /** Khảo sát nhận người bắt đầu làm: đã mở và chưa tới hạn chót của đợt thi. */
+    private Mono<Survey> startableSurvey(String surveyId, Instant now) {
+        return survey(surveyId).flatMap(survey -> survey.isOpenAt(now)
+                ? Mono.just(survey)
+                : Mono.error(new ResponseStatusException(HttpStatus.CONFLICT,
+                        survey.isOpen() ? "Đợt thi đã kết thúc" : "Khảo sát không mở")));
+    }
+
+    private Mono<Survey> survey(String surveyId) {
         return surveys.get(surveyId)
-                .switchIfEmpty(Mono.error(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Không có khảo sát " + surveyId)))
-                .flatMap(survey -> survey.isOpen()
-                        ? Mono.just(survey)
-                        : Mono.error(new ResponseStatusException(HttpStatus.CONFLICT, "Khảo sát không mở")));
+                .switchIfEmpty(Mono.error(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Không có khảo sát " + surveyId)));
     }
 
     private static Query byId(String id) {

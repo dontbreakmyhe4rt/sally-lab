@@ -1,13 +1,19 @@
 package com.sallylab;
 
 import com.sallylab.response.ResponseService;
+import com.sallylab.response.ResponseStatus;
 import com.sallylab.response.SurveyResponse;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.mongodb.core.query.Query;
 import reactor.core.publisher.Flux;
 
+import java.time.Duration;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 import static org.springframework.data.mongodb.core.query.Criteria.where;
 
 /**
@@ -168,5 +174,103 @@ class ResponseFlowTest extends IntegrationTestBase {
         long documents = mongo.count(new Query(where("surveyId").is(survey).and("userId").is(user)),
                 SurveyResponse.class).block();
         assertThat(documents).isEqualTo(1);
+    }
+
+    // ------------------------------------------------------------------ bài thi có giới hạn thời gian
+
+    @Test
+    void start_setsADeadline_thatRestartingDoesNotReset() {
+        String survey = createOpenSurvey("Đồng hồ", 600, null);
+        String user = newUser();
+        Instant before = Instant.now().truncatedTo(ChronoUnit.MILLIS);
+
+        start(survey, user).expectStatus().isOk().expectBody().jsonPath("$.deadline").exists();
+        Instant deadline = stored(survey, user).deadline();
+        assertThat(deadline).isBetween(before.plusSeconds(600), Instant.now().plusSeconds(600));
+
+        // Bấm "bắt đầu" lại (tab khác, tải lại trang): đồng hồ không chạy lại từ đầu.
+        start(survey, user).expectStatus().isOk();
+        assertThat(stored(survey, user).deadline()).isEqualTo(deadline);
+    }
+
+    @Test
+    void deadline_isCappedByTheEndOfTheExamWindow() {
+        Instant closesAt = Instant.now().plusSeconds(60).truncatedTo(ChronoUnit.SECONDS);
+        String survey = createOpenSurvey("Vào muộn", 3600, closesAt);
+        String user = newUser();
+
+        // Làm bài 1 giờ nhưng đợt thi đóng sau 1 phút: hạn nộp là lúc đóng.
+        start(survey, user).expectStatus().isOk();
+        assertThat(stored(survey, user).deadline()).isEqualTo(closesAt);
+    }
+
+    @Test
+    void start_afterTheExamWindowCloses_isRejected() {
+        String survey = createOpenSurvey("Đợt thi kết thúc", 3600, Instant.now().plusSeconds(1));
+
+        // Không ai đóng khảo sát: hết giờ là tự đóng, theo đồng hồ.
+        await().atMost(Duration.ofSeconds(5))
+                .untilAsserted(() -> start(survey, newUser()).expectStatus().isEqualTo(409));
+    }
+
+    @Test
+    void autosave_isAcceptedWithinTheGrace_andRejectedAfterIt() {
+        String survey = createOpenSurvey("Hết giờ");
+        String user = newUser();
+        start(survey, user).expectStatus().isOk();
+
+        // Hết giờ 1 giây trước, vẫn trong grace (5 giây ở profile test): request gửi trước giờ, đến muộn vì mạng.
+        setDeadline(survey, user, Instant.now().minusSeconds(1));
+        answer(survey, user, "q1", "\"A\"", 1).expectStatus().isOk();
+
+        // Quá hạn nộp + grace: từ chối. (Hoặc job tự nộp đã nộp bài: cũng 409.)
+        setDeadline(survey, user, Instant.now().minusSeconds(60));
+        answer(survey, user, "q1", "\"B\"", 2).expectStatus().isEqualTo(409);
+    }
+
+    @Test
+    void submit_withinTheGrace_stillWritesTheClientsCopy() {
+        String survey = createOpenSurvey("Nộp sát giờ");
+        String user = newUser();
+        start(survey, user).expectStatus().isOk();
+        answer(survey, user, "q1", "\"A\"", 1).expectStatus().isOk();
+
+        setDeadline(survey, user, Instant.now().minusSeconds(1));
+        submitWithCopy(survey, user, "{\"q4\": {\"value\": 5, \"seq\": 1}}").expectStatus().isOk();
+
+        assertThat(stored(survey, user).answersOrEmpty()).containsKeys("q1", "q4");
+    }
+
+    @Test
+    void submit_afterTheGrace_needsNoRequiredAnswers_andIgnoresTheLateCopy() {
+        String survey = createOpenSurvey("Nộp khi đã hết giờ");
+        String user = newUser();
+        start(survey, user).expectStatus().isOk();
+        answer(survey, user, "q1", "\"A\"", 1).expectStatus().isOk();
+
+        setDeadline(survey, user, Instant.now().minusSeconds(60));
+        // q4 (bắt buộc) chỉ có trong bản sao, gửi sau hạn nộp + grace: không được ghi. Hết giờ thì nộp những gì đang có,
+        // không đòi đủ câu bắt buộc. (Job tự nộp có thể nộp trước: kết quả như nhau.)
+        submitWithCopy(survey, user, "{\"q4\": {\"value\": 5, \"seq\": 1}}")
+                .expectStatus().isOk().expectBody().jsonPath("$.status").isEqualTo("SUBMITTED");
+
+        assertThat(stored(survey, user).answersOrEmpty()).containsKey("q1").doesNotContainKey("q4");
+    }
+
+    @Test
+    void abandonedResponse_isSubmittedAutomatically_withTheAnswersSavedInTime() {
+        String survey = createOpenSurvey("Bỏ dở");
+        String user = newUser();
+        start(survey, user).expectStatus().isOk();
+        answer(survey, user, "q1", "\"B\"", 1).expectStatus().isOk();
+
+        // Người làm đóng tab, không ai bấm nộp.
+        setDeadline(survey, user, Instant.now().minusSeconds(60));
+
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+            SurveyResponse saved = stored(survey, user);
+            assertThat(saved.status()).isEqualTo(ResponseStatus.SUBMITTED);
+            assertThat(saved.answersOrEmpty().get("q1").value()).isEqualTo("B");
+        });
     }
 }

@@ -26,9 +26,19 @@ sally:
     # thấy việc mở/đóng trễ tối đa bao lâu, và bao lâu mỗi instance tải lại một lần. Id không tồn tại cũng được cache.
     survey-ttl: 5s
     survey-max-size: 10000
-    # Bản khảo sát ghi vào Redis ngay lúc mở (và ghi lại lúc đóng), đọc khi Caffeine trượt. Nội dung bất biến nên TTL dài
-    # được; hết hạn hay mất key thì đọc MongoDB. Đặt dài hơn thời gian một đợt khảo sát.
-    survey-redis-ttl: 30d
+    # Bản khảo sát ghi vào Redis MỘT lần lúc mở (bất biến), đọc khi Caffeine trượt. Sống tới closesAt cộng thêm chừng này
+    # rồi Redis tự dọn; hết hạn hay mất key thì đọc MongoDB.
+    survey-redis-ttl-after-close: 1d
+  exam:
+    # Sau hạn nộp vẫn nhận thêm chừng này: request gửi trước giờ nhưng đến muộn vì mạng, và để đợt nộp dồn lúc hết giờ
+    # trải ra 30 giây thay vì một giây.
+    grace: 30s
+    # Mở khảo sát không nói closesAt thì đợt thi kéo dài chừng này; closesAt không được xa hơn max-window.
+    default-window: 24h
+    max-window: 30d
+    # Job tự nộp bài cho người bỏ dở (đóng tab, mất mạng) khi đã quá hạn nộp + grace.
+    auto-submit-interval-ms: 10000
+    auto-submit-batch-size: 500
   autosave:
     # direct: mỗi lần lưu một câu là một lần ghi MongoDB.
     # buffered: ghi Redis (bản nháp + stream) rồi trả lời ngay; consumer gom thành bulkWrite sang MongoDB.

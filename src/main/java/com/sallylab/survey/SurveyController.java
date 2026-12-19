@@ -16,7 +16,8 @@ import reactor.core.publisher.Mono;
  * API khảo sát.
  * <ul>
  *   <li>{@code /surveys/**}: người làm khảo sát. Luồng NÓNG: đọc qua cache.</li>
- *   <li>{@code /admin/surveys/**}: người tạo khảo sát. Luồng ít, đi thẳng DB. Nội dung chỉ sửa được lúc DRAFT.</li>
+ *   <li>{@code /admin/surveys/**}: người tạo khảo sát. Luồng ít, đi thẳng DB. Nội dung chỉ sửa được lúc DRAFT; hạn chót
+ *       đặt một lần lúc mở.</li>
  * </ul>
  * Lab không làm xác thực: người dùng được nhận diện bằng header {@code X-User-Id}.
  */
@@ -53,11 +54,13 @@ public class SurveyController {
         return admin.update(id, request);
     }
 
+    /** Thân request không bắt buộc: {@code {"closesAt": "2026-12-20T10:00:00Z"}}. */
     @PostMapping("/admin/surveys/{id}/open")
-    public Mono<Survey> open(@PathVariable String id) {
-        return admin.open(id);
+    public Mono<Survey> open(@PathVariable String id, @RequestBody(required = false) OpenRequest request) {
+        return admin.open(id, request == null ? null : request.closesAt());
     }
 
+    /** Đóng tay khẩn cấp. Bình thường khảo sát tự đóng lúc {@code closesAt}. */
     @PostMapping("/admin/surveys/{id}/close")
     public Mono<Survey> close(@PathVariable String id) {
         return admin.close(id);

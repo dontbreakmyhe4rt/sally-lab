@@ -1,10 +1,13 @@
 package com.sallylab;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.sallylab.response.SurveyResponse;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.reactive.AutoConfigureWebTestClient;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.data.mongodb.core.ReactiveMongoTemplate;
+import org.springframework.data.mongodb.core.query.Query;
+import org.springframework.data.mongodb.core.query.Update;
 import org.springframework.data.redis.core.ReactiveStringRedisTemplate;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.ActiveProfiles;
@@ -15,7 +18,10 @@ import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.MongoDBContainer;
 import org.testcontainers.utility.DockerImageName;
 
+import java.time.Instant;
 import java.util.UUID;
+
+import static org.springframework.data.mongodb.core.query.Criteria.where;
 
 /**
  * Nền chung cho test tích hợp: ứng dụng đầy đủ + MongoDB và Redis THẬT (Testcontainers, cần Docker).
@@ -53,24 +59,54 @@ public abstract class IntegrationTestBase {
     }
 
     /**
-     * Tạo và mở một khảo sát 4 câu:
+     * Tạo và mở một khảo sát 4 câu, làm bài trong 1 giờ, đợt thi kéo dài mặc định ({@code sally.exam.default-window}):
      * q1 chọn một (A, B, C, bắt buộc), q2 chọn nhiều (x, y, z), q3 tự luận, q4 chấm điểm (bắt buộc).
      */
     protected String createOpenSurvey(String title) {
+        return createOpenSurvey(title, 3600, null);
+    }
+
+    /** @param closesAt hạn chót của đợt thi; null thì để server lấy mặc định */
+    protected String createOpenSurvey(String title, int timeLimitSeconds, Instant closesAt) {
+        String id = createDraftSurvey(title, timeLimitSeconds);
+        web.post().uri("/admin/surveys/{id}/open", id)
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(closesAt == null ? "{}" : "{\"closesAt\": \"" + closesAt + "\"}")
+                .exchange().expectStatus().isOk();
+        return id;
+    }
+
+    protected String createDraftSurvey(String title, int timeLimitSeconds) {
         String body = """
-                {"title": "%s", "questions": [
+                {"title": "%s", "timeLimitSeconds": %d, "questions": [
                   {"id": "q1", "type": "SINGLE_CHOICE", "text": "Bạn chọn gì?", "required": true, "options": ["A", "B", "C"]},
                   {"id": "q2", "type": "MULTI_CHOICE", "text": "Chọn nhiều", "required": false, "options": ["x", "y", "z"]},
                   {"id": "q3", "type": "TEXT", "text": "Góp ý", "required": false},
                   {"id": "q4", "type": "RATING", "text": "Chấm điểm", "required": true}
-                ]}""".formatted(title);
+                ]}""".formatted(title, timeLimitSeconds);
         JsonNode created = web.post().uri("/admin/surveys")
                 .contentType(MediaType.APPLICATION_JSON).bodyValue(body)
                 .exchange().expectStatus().isCreated()
                 .expectBody(JsonNode.class).returnResult().getResponseBody();
-        String id = created.get("id").asText();
-        web.post().uri("/admin/surveys/{id}/open", id).exchange().expectStatus().isOk();
-        return id;
+        return created.get("id").asText();
+    }
+
+    /**
+     * Giả lập đồng hồ đã chạy: đặt hạn nộp của một bài làm về {@code deadline}, trên MongoDB và trên bản nháp Redis (nếu
+     * có, chế độ buffered). Để test không phải chờ hết thời gian làm bài thật (tối thiểu 10 giây).
+     */
+    protected void setDeadline(String surveyId, String userId, Instant deadline) {
+        String id = SurveyResponse.idOf(surveyId, userId);
+        mongo.updateFirst(new Query(where("_id").is(id)), new Update().set("deadline", deadline), SurveyResponse.class)
+                .block();
+        String draft = "draft:" + id;
+        if (Boolean.TRUE.equals(redis.hasKey(draft).block())) {
+            redis.opsForHash().put(draft, "_deadline", String.valueOf(deadline.toEpochMilli())).block();
+        }
+    }
+
+    protected SurveyResponse stored(String surveyId, String userId) {
+        return mongo.findById(SurveyResponse.idOf(surveyId, userId), SurveyResponse.class).block();
     }
 
     protected WebTestClient.ResponseSpec start(String surveyId, String userId) {

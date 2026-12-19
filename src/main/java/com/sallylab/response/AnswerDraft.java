@@ -28,15 +28,16 @@ import java.util.Map;
  * <h2>Dữ liệu</h2>
  * <pre>
  *  draft:{surveyId:userId}  HASH  _status       IN_PROGRESS | SUBMITTING | SUBMITTED
+ *                                 _deadline     hạn nộp (epoch milli), chép từ document lúc dựng bản nháp
  *                                 s:{qid}       seq đang lưu
  *                                 v:{qid}       giá trị (JSON)
  *                                 t:{qid}       thời điểm (epoch milli)
  *  answers:stream           STREAM  rid, qid, seq, v, t    (consumer đọc, ghi MongoDB theo lô)
  * </pre>
  *
- * <p>Kiểm tra seq, ghi bản nháp và XADD nằm trong MỘT script Lua: Redis chạy script nguyên khối, không có request nào
- * chen vào giữa "kiểm tra" và "ghi". Lưu ý khi chạy Redis Cluster: script chỉ được đụng key cùng một slot, phải đặt
- * hash tag hoặc chia stream theo slot. Lab dùng một Redis nên không làm.
+ * <p>Kiểm tra trạng thái, hạn nộp, seq, ghi bản nháp và XADD nằm trong MỘT script Lua: Redis chạy script nguyên khối,
+ * không có request nào chen vào giữa "kiểm tra" và "ghi". Lưu ý khi chạy Redis Cluster: script chỉ được đụng key cùng
+ * một slot, phải đặt hash tag hoặc chia stream theo slot. Lab dùng một Redis nên không làm.
  */
 @Component
 public class AnswerDraft {
@@ -47,6 +48,8 @@ public class AnswerDraft {
     static final long NO_DRAFT = -1;
     /** Bài đang nộp hoặc đã nộp. */
     static final long LOCKED = -2;
+    /** Đã quá hạn nộp + grace. */
+    static final long EXPIRED = -3;
 
     static final String IN_PROGRESS = "IN_PROGRESS";
     static final String SUBMITTING = "SUBMITTING";
@@ -54,11 +57,17 @@ public class AnswerDraft {
 
     private static final String STATUS = "_status";
 
-    /** KEYS: draft, stream. ARGV: qid, seq, valueJson, atMillis, responseId, ttlSeconds. */
+    /**
+     * KEYS: draft, stream. ARGV: qid, seq, valueJson, atMillis, responseId, ttlSeconds, cutoffMillis.
+     * Hạn nộp ({@code _deadline}) được kiểm tra NGAY TRONG script, cùng lúc với trạng thái và seq: không có khoảng hở.
+     * cutoff = giờ server − grace, do ứng dụng truyền vào (cùng đồng hồ với điều kiện ở chế độ direct).
+     */
     private static final RedisScript<Long> SAVE = RedisScript.of("""
             local status = redis.call('HGET', KEYS[1], '_status')
             if not status then return -1 end
             if status ~= 'IN_PROGRESS' then return -2 end
+            local deadline = tonumber(redis.call('HGET', KEYS[1], '_deadline') or '0')
+            if deadline < tonumber(ARGV[7]) then return -3 end
             local current = tonumber(redis.call('HGET', KEYS[1], 's:' .. ARGV[1]) or '0')
             if current >= tonumber(ARGV[2]) then return current end
             redis.call('HSET', KEYS[1], 's:' .. ARGV[1], ARGV[2], 'v:' .. ARGV[1], ARGV[3], 't:' .. ARGV[1], ARGV[4])
@@ -106,11 +115,16 @@ public class AnswerDraft {
         this.props = props;
     }
 
-    /** @return {@link #SAVED}, {@link #NO_DRAFT}, {@link #LOCKED}, hoặc số dương là seq đang lưu (request cũ) */
-    Mono<Long> save(AnswerUpdate update) {
+    /**
+     * @param cutoff giờ server − grace: bài có hạn nộp trước mốc này thì không nhận nữa
+     * @return {@link #SAVED}, {@link #NO_DRAFT}, {@link #LOCKED}, {@link #EXPIRED}, hoặc số dương là seq đang lưu
+     *         (request cũ)
+     */
+    Mono<Long> save(AnswerUpdate update, Instant cutoff) {
         return redis.execute(SAVE, List.of(key(update.responseId()), props.stream()), List.of(
                         update.questionId(), String.valueOf(update.seq()), toJson(update.value()),
-                        String.valueOf(update.at().toEpochMilli()), update.responseId(), ttlSeconds()))
+                        String.valueOf(update.at().toEpochMilli()), update.responseId(), ttlSeconds(),
+                        String.valueOf(cutoff.toEpochMilli())))
                 .next();
     }
 
@@ -119,6 +133,8 @@ public class AnswerDraft {
         List<String> args = new ArrayList<>();
         args.add(ttlSeconds());
         args.add(response.status() == ResponseStatus.SUBMITTED ? SUBMITTED : IN_PROGRESS);
+        args.add("_deadline");
+        args.add(String.valueOf(response.deadline() == null ? 0 : response.deadline().toEpochMilli()));
         response.answersOrEmpty().forEach((qid, answer) -> {
             args.add("s:" + qid);
             args.add(String.valueOf(answer.seq()));
@@ -179,7 +195,7 @@ public class AnswerDraft {
                 }
             }
             return new SurveyResponse(fromMongo.id(), fromMongo.surveyId(), fromMongo.userId(), fromMongo.status(),
-                    merged, fromMongo.startedAt(), fromMongo.updatedAt(), fromMongo.submittedAt());
+                    merged, fromMongo.startedAt(), fromMongo.updatedAt(), fromMongo.submittedAt(), fromMongo.deadline());
         });
     }
 
