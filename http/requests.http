@@ -42,7 +42,7 @@ Content-Type: application/json
 
 {"value": 5, "seq": 1}
 
-### 7. Request cũ đến muộn (seq nhỏ hơn): bị bỏ qua, saved = false
+### 7. Request cũ đến muộn (seq nhỏ hơn): bị bỏ qua (direct: saved = false; buffered: saved = true "đã nhận", bị bỏ lúc ghi)
 PUT http://localhost:8080/surveys/{{surveyId}}/responses/answers/q4
 X-User-Id: alice
 Content-Type: application/json

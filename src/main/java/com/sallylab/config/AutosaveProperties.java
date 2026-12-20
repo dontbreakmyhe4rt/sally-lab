@@ -8,13 +8,13 @@ import java.time.Duration;
  * Lưu câu trả lời ({@code sally.autosave}). {@code reclaimIntervalMs} chỉ được đọc trong {@code @Scheduled} của
  * {@link com.sallylab.response.AnswerStreamConsumer}.
  *
- * <p>{@code draftKeepAfterDeadline}: bản nháp trên Redis sống tới hạn nộp cộng thêm chừng này. Phải dài hơn hẳn
- * grace + chu kỳ của job tự nộp + độ trễ của consumer: job nộp hộ cần đọc bản nháp để lấy những câu còn trong hàng đợi.
+ * <p>{@code submitWait}: lúc nộp bài, chờ hàng đợi ghi xong các câu nhận trước lúc nộp tối đa chừng này, quá thì 503
+ * để client thử lại (xem {@link com.sallylab.response.AnswerQueue#awaitWrittenUpTo}).
  */
 @ConfigurationProperties(prefix = "sally.autosave")
 public record AutosaveProperties(Mode mode, String stream, String deadLetterStream, String group, int batchSize,
                                  Duration idleDelay, long reclaimIntervalMs, Duration reclaimMinIdle, int maxDeliveries,
-                                 Duration draftKeepAfterDeadline) {
+                                 Duration submitWait) {
 
     public boolean buffered() {
         return mode == Mode.BUFFERED;
@@ -23,7 +23,7 @@ public record AutosaveProperties(Mode mode, String stream, String deadLetterStre
     public enum Mode {
         /** Mỗi lần lưu một câu là một lần ghi MongoDB. */
         DIRECT,
-        /** Ghi Redis (bản nháp + stream) rồi trả lời ngay; consumer gom thành bulkWrite sang MongoDB. */
+        /** Đẩy vào Redis Stream rồi trả lời ngay; consumer gom thành bulkWrite sang MongoDB. */
         BUFFERED
     }
 }

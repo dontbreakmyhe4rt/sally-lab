@@ -1,5 +1,6 @@
 package com.sallylab;
 
+import com.sallylab.response.ResponseStatus;
 import com.sallylab.response.SurveyResponse;
 import org.junit.jupiter.api.Test;
 import org.springframework.data.domain.Range;
@@ -17,7 +18,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 import static org.springframework.data.mongodb.core.query.Criteria.where;
 
-/** #1 Gom ghi: câu trả lời đi qua Redis Stream, consumer ghi MongoDB theo lô. Chế độ mặc định là buffered. */
+/**
+ * #1 Gom ghi: câu trả lời đi qua Redis Stream, consumer ghi MongoDB theo lô. Chế độ mặc định là buffered. Không có bản
+ * nháp: trên Redis chỉ có stream.
+ */
 class BufferedAutosaveTest extends IntegrationTestBase {
 
     private static final String STREAM = "answers:stream";
@@ -83,32 +87,10 @@ class BufferedAutosaveTest extends IntegrationTestBase {
         });
     }
 
-    @Test
-    void whenTheDraftIsLost_itIsRebuiltFromMongo_andOldRequestsAreStillRejected() {
-        String survey = createOpenSurvey("Mất bản nháp");
-        String user = newUser();
-        start(survey, user).expectStatus().isOk();
-        answer(survey, user, "q1", "\"C\"", 3).expectStatus().isOk();
-        String responseId = SurveyResponse.idOf(survey, user);
-        await().atMost(Duration.ofSeconds(10)).until(() -> {
-            SurveyResponse saved = mongo.findById(responseId, SurveyResponse.class).block();
-            return saved.answersOrEmpty().containsKey("q1");
-        });
-
-        // Giả lập bản nháp hết hạn hoặc Redis mất dữ liệu.
-        redis.delete("draft:" + responseId).block();
-
-        // Bản nháp được dựng lại từ MongoDB (seq 3), nên request cũ (seq 2) vẫn bị từ chối.
-        answer(survey, user, "q1", "\"A\"", 2).expectStatus().isOk()
-                .expectBody().jsonPath("$.saved").isEqualTo(false).jsonPath("$.currentSeq").isEqualTo(3);
-        answer(survey, user, "q1", "\"B\"", 4).expectStatus().isOk()
-                .expectBody().jsonPath("$.saved").isEqualTo(true);
-    }
-
     /**
-     * Khe hở của ghi đệm: câu đã báo "lưu thành công" nhưng mới nằm trên Redis, Redis mất dữ liệu trước khi consumer
-     * ghi xuống MongoDB. Giả lập: xóa câu q4 khỏi MongoDB và xóa bản nháp. Nộp không kèm bản sao thì thiếu câu bắt buộc;
-     * nộp kèm bản sao của client thì câu được bổ sung.
+     * Khe hở của ghi đệm: câu đã báo "đã nhận" nhưng mới nằm trong stream, Redis mất dữ liệu trước khi consumer ghi
+     * xuống MongoDB. Giả lập: xóa câu q4 khỏi MongoDB sau khi stream đã rỗng. Nộp không kèm bản sao thì thiếu câu bắt
+     * buộc; nộp kèm bản sao của client thì câu được bổ sung.
      */
     @Test
     void answersLostWithRedis_areRecoveredFromTheClientsCopy_onSubmit() {
@@ -119,19 +101,11 @@ class BufferedAutosaveTest extends IntegrationTestBase {
         answer(survey, user, "q4", "5", 1).expectStatus().isOk();   // 200: client tin là đã lưu
         String responseId = SurveyResponse.idOf(survey, user);
         // Chờ consumer ghi xong VÀ xóa bản ghi khỏi stream, để không có lần ghi nào đến sau bước giả lập bên dưới.
-        await().atMost(Duration.ofSeconds(10)).until(() -> {
-            SurveyResponse saved = mongo.findById(responseId, SurveyResponse.class).block();
-            boolean inMongo = saved.answersOrEmpty().containsKey("q1") && saved.answersOrEmpty().containsKey("q4");
-            boolean drained = redis.<String, String>opsForStream().range(STREAM, Range.unbounded())
-                    .filter(record -> responseId.equals(record.getValue().get("rid")))
-                    .hasElements().map(any -> !any).block();
-            return inMongo && drained;
-        });
+        awaitWritten();
 
         // Redis mất dữ liệu trước khi q4 kịp xuống MongoDB.
         mongo.updateFirst(new Query(where("_id").is(responseId)), new Update().unset("answers.q4"),
                 SurveyResponse.class).block();
-        redis.delete("draft:" + responseId).block();
 
         submit(survey, user).expectStatus().isBadRequest();   // không có bản sao: thiếu q4
 
@@ -143,23 +117,25 @@ class BufferedAutosaveTest extends IntegrationTestBase {
                 .jsonPath("$.answers.q4.value").isEqualTo(5);
     }
 
-    // ------------------------------------------------------------------ bản nháp: dung lượng và vòng đời
+    // ------------------------------------------------------------------ nộp bài chờ hàng đợi
 
+    /**
+     * Consumer chậm: câu đã được nhận (200) nhưng chưa xuống MongoDB khi người dùng bấm nộp. Giả lập bằng một bản ghi bị
+     * consumer đã chết giữ: chỉ được ghi sau khi reclaim (500ms trong profile test). Nộp KHÔNG kèm bản sao (như job nộp
+     * hộ) vẫn có câu đó, vì nộp bài chờ hàng đợi ghi xong mọi câu nhận trước lúc nộp rồi mới đọc MongoDB.
+     */
     @Test
-    void answersStillOnlyInTheDraft_areSubmitted_evenWithoutTheClientsCopy() {
+    void submit_waitsForAnswersStillInTheQueue() {
         String survey = createOpenSurvey("Consumer chậm");
         String user = newUser();
         start(survey, user).expectStatus().isOk();
+        answer(survey, user, "q1", "\"B\"", 1).expectStatus().isOk();
         String responseId = SurveyResponse.idOf(survey, user);
 
-        // Giả lập consumer chậm: câu đã vào bản nháp (đã báo lưu thành công) nhưng chưa xuống MongoDB. Ghi thẳng vào
-        // bản nháp, không qua stream, để consumer không ghi giúp.
-        long now = System.currentTimeMillis();
-        redis.<String, String>opsForHash().putAll("draft:" + responseId, Map.of(
-                "a:q1", "1|" + now + "|\"B\"",
-                "a:q4", "1|" + now + "|4")).block();
+        redis.execute(ADD_AND_ABANDON, List.of(STREAM), List.of(responseId, "q4", "1", "4",
+                String.valueOf(System.currentTimeMillis()), GROUP)).blockLast();
 
-        // Không có bản sao (như khi job nộp hộ): các câu vẫn được ghi, lấy từ bản nháp.
+        // q4 (bắt buộc) chưa có trong MongoDB lúc bấm nộp. Không chờ hàng đợi thì sẽ là 400 "chưa trả lời câu bắt buộc".
         submit(survey, user).expectStatus().isOk()
                 .expectBody()
                 .jsonPath("$.status").isEqualTo("SUBMITTED")
@@ -167,38 +143,35 @@ class BufferedAutosaveTest extends IntegrationTestBase {
                 .jsonPath("$.answers.q4.value").isEqualTo(4);
     }
 
+    /** Request lạc vẫn nhận 200 ("đã nhận"), nhưng điều kiện trong câu update của consumer chặn, không ghi gì. */
     @Test
-    void draft_isDeletedOnSubmit_andLateSavesAreRejectedWithoutRebuildingIt() {
-        String survey = createOpenSurvey("Xóa bản nháp");
+    void lateRequests_areAccepted_butNeverWritten() {
+        String survey = createOpenSurvey("Request lạc");
         String user = newUser();
         start(survey, user).expectStatus().isOk();
-        answer(survey, user, "q1", "\"A\"", 1).expectStatus().isOk();
-        answer(survey, user, "q4", "3", 1).expectStatus().isOk();
-        String draft = "draft:" + SurveyResponse.idOf(survey, user);
-
+        answer(survey, user, "q1", "\"C\"", 1).expectStatus().isOk();
+        answer(survey, user, "q4", "4", 1).expectStatus().isOk();
         submit(survey, user).expectStatus().isOk();
-        assertThat(redis.hasKey(draft).block()).isFalse();
 
-        // Lần lưu đến muộn: không thấy bản nháp, đọc MongoDB thấy SUBMITTED, 409, và KHÔNG dựng lại bản nháp.
-        answer(survey, user, "q1", "\"B\"", 2).expectStatus().isEqualTo(409);
-        assertThat(redis.hasKey(draft).block()).isFalse();
+        // Sau khi nộp: tab cũ còn gửi lưu.
+        answer(survey, user, "q1", "\"A\"", 2).expectStatus().isOk().expectBody().jsonPath("$.saved").isEqualTo(true);
+        awaitWritten();
+
+        SurveyResponse saved = stored(survey, user);
+        assertThat(saved.status()).isEqualTo(ResponseStatus.SUBMITTED);
+        assertThat(saved.answersOrEmpty().get("q1").value()).isEqualTo("C");
+        assertThat(saved.answersOrEmpty().get("q1").seq()).isEqualTo(1);
     }
 
+    /** Chỉ còn stream trên Redis: không có key nào khác theo từng bài làm. */
     @Test
-    void draft_expiresWithTheDeadline_andKeepsOneFieldPerAnswer() {
-        String survey = createOpenSurvey("Vòng đời bản nháp", 600, null);
+    void autosave_keepsNoPerResponseStateInRedis() {
+        String survey = createOpenSurvey("Không bản nháp");
         String user = newUser();
         start(survey, user).expectStatus().isOk();
         answer(survey, user, "q1", "\"A\"", 1).expectStatus().isOk();
-        answer(survey, user, "q1", "\"C\"", 2).expectStatus().isOk();
-        String draft = "draft:" + SurveyResponse.idOf(survey, user);
 
-        // Hết hạn lúc deadline (10 phút nữa) + draft-keep-after-deadline (10 phút), không phải một TTL cố định.
-        assertThat(redis.getExpire(draft).block()).isBetween(Duration.ofSeconds(1180), Duration.ofSeconds(1200));
-        // Mỗi câu một trường "seq|thời điểm|giá trị": 50 câu vẫn dưới ngưỡng listpack của Redis.
-        Map<Object, Object> fields = redis.opsForHash().entries(draft)
-                .collectMap(Map.Entry::getKey, Map.Entry::getValue).block();
-        assertThat(fields).containsOnlyKeys("_status", "_deadline", "a:q1");
-        assertThat((String) fields.get("a:q1")).startsWith("2|").endsWith("|\"C\"");
+        String responseId = SurveyResponse.idOf(survey, user);
+        assertThat(redis.keys("*" + responseId + "*").collectList().block()).isEmpty();
     }
 }

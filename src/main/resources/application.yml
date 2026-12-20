@@ -41,7 +41,7 @@ sally:
     auto-submit-batch-size: 500
   autosave:
     # direct: mỗi lần lưu một câu là một lần ghi MongoDB.
-    # buffered: ghi Redis (bản nháp + stream) rồi trả lời ngay; consumer gom thành bulkWrite sang MongoDB.
+    # buffered: đẩy vào Redis Stream (một lệnh XADD) rồi trả lời ngay; consumer gom thành bulkWrite sang MongoDB.
     mode: buffered
     stream: answers:stream
     dead-letter-stream: answers:dead
@@ -55,9 +55,9 @@ sally:
     reclaim-interval-ms: 10000
     reclaim-min-idle: 30s
     max-deliveries: 10
-    # Bản nháp trên Redis sống tới hạn nộp + chừng này (và bị xóa ngay khi nộp xong). Phải dài hơn hẳn grace + chu kỳ job
-    # tự nộp + độ trễ consumer, vì job nộp hộ đọc bản nháp để lấy các câu còn trong hàng đợi.
-    draft-keep-after-deadline: 10m
+    # Lúc nộp bài: chờ hàng đợi ghi xong các câu nhận trước lúc nộp tối đa chừng này (bình thường vài chục mili giây).
+    # Quá thì 503, client thử lại trong khoảng grace.
+    submit-wait: 2s
   protection:
     # Quá chừng này request đang xử lý cùng lúc trên một instance thì trả 503 ngay (load shedding).
     max-in-flight: 2000

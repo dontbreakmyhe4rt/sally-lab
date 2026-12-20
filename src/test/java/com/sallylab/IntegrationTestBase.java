@@ -18,9 +18,11 @@ import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.MongoDBContainer;
 import org.testcontainers.utility.DockerImageName;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.UUID;
 
+import static org.awaitility.Awaitility.await;
 import static org.springframework.data.mongodb.core.query.Criteria.where;
 
 /**
@@ -92,17 +94,26 @@ public abstract class IntegrationTestBase {
     }
 
     /**
-     * Giả lập đồng hồ đã chạy: đặt hạn nộp của một bài làm về {@code deadline}, trên MongoDB và trên bản nháp Redis (nếu
-     * có, chế độ buffered). Để test không phải chờ hết thời gian làm bài thật (tối thiểu 10 giây).
+     * Giả lập đồng hồ đã chạy: đặt hạn nộp của một bài làm về {@code deadline}, để test không phải chờ hết thời gian làm
+     * bài thật (tối thiểu 10 giây).
+     *
+     * <p>Chờ hàng đợi ghi xong TRƯỚC khi đổi hạn nộp: consumer so hạn nộp (đọc lúc ghi) với thời điểm nhận câu. Không chờ
+     * thì một câu nhận lúc còn giờ, ghi sau khi test đã lùi hạn nộp, sẽ bị coi là nộp muộn: điều không xảy ra ngoài thực
+     * tế, vì hạn nộp không đổi sau khi bắt đầu (trừ khi đóng khảo sát khẩn cấp).
      */
     protected void setDeadline(String surveyId, String userId, Instant deadline) {
+        awaitWritten();
         String id = SurveyResponse.idOf(surveyId, userId);
         mongo.updateFirst(new Query(where("_id").is(id)), new Update().set("deadline", deadline), SurveyResponse.class)
                 .block();
-        String draft = "draft:" + id;
-        if (Boolean.TRUE.equals(redis.hasKey(draft).block())) {
-            redis.opsForHash().put(draft, "_deadline", String.valueOf(deadline.toEpochMilli())).block();
-        }
+    }
+
+    /**
+     * Chờ hàng đợi câu trả lời rỗng: mọi câu đã gửi đều đã được ghi (hoặc bị bỏ). Chế độ direct không có hàng đợi: trả về
+     * ngay.
+     */
+    protected void awaitWritten() {
+        await().atMost(Duration.ofSeconds(10)).until(() -> redis.opsForStream().size("answers:stream").block() == 0);
     }
 
     protected SurveyResponse stored(String surveyId, String userId) {

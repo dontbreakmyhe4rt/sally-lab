@@ -1,5 +1,6 @@
 package com.sallylab.response;
 
+import com.sallylab.config.ExamProperties;
 import org.springframework.data.mongodb.core.BulkOperations.BulkMode;
 import org.springframework.data.mongodb.core.FindAndModifyOptions;
 import org.springframework.data.mongodb.core.ReactiveBulkOperations;
@@ -10,6 +11,7 @@ import org.springframework.data.mongodb.core.query.Update;
 import org.springframework.stereotype.Component;
 import reactor.core.publisher.Mono;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -30,13 +32,17 @@ import static org.springframework.data.mongodb.core.query.Criteria.where;
  *   <li>Ghi lại một lô đã ghi (consumer chết trước khi xác nhận, nhận lại bản ghi) không làm sai dữ liệu: idempotent.</li>
  * </ul>
  *
- * <h2>Hạn nộp</h2>
- * Autosave chế độ direct có thêm điều kiện {@code deadline > cutoff}, với cutoff = bây giờ − grace: hết giờ thì không ghi
- * được. Câu đã được Redis nhận (stream) thì KHÔNG có điều kiện này: script Lua đã kiểm tra hạn nộp lúc nhận, còn consumer
- * có thể ghi xuống muộn hơn nhiều.
+ * <h2>Mọi kiểm tra nằm trong câu update</h2>
+ * Mỗi lệnh ghi một câu chỉ khớp khi: bài còn {@code IN_PROGRESS}, seq mới hơn, và {@code deadline > at − grace}, với
+ * {@code at} là giờ server lúc NHẬN request (không phải lúc ghi). Vì vậy consumer ghi muộn bao lâu cũng đúng: câu nhận
+ * trong giờ thì được ghi, câu nhận sau giờ hay sau khi nộp thì bị bỏ. Không cần bản nháp trên Redis để kiểm tra trước.
+ *
+ * <p>Trường hợp biên chấp nhận: trong một lô, cùng một câu chỉ giữ lần có seq lớn nhất. Nếu lần đó đến SAU giờ (bị bỏ)
+ * mà lần trước đến trong giờ, lần trước cũng không được ghi. Chỉ xảy ra khi client vẫn gửi lưu sau khi giao diện đã khóa
+ * và không tự nộp; khi tự nộp, bản sao của client đã mang câu đó.
  *
  * <h2>Nộp bài: so trong bộ nhớ, ghi một lệnh</h2>
- * {@link #newerThan} so các câu ứng viên (bản nháp, bản sao của client) với document đã đọc; {@link #submit} ghi phần
+ * {@link #newerThan} so bản sao của client với document đã đọc; {@link #submit} ghi phần
  * chênh lệch VÀ đổi trạng thái trong MỘT {@code findAndModify}. Không biến mỗi câu trong bản sao thành một lệnh ghi:
  * lúc hết giờ cả ca nộp cùng lúc, 10.000 bài × 50 câu sẽ là nửa triệu lệnh gần như đều vô ích.
  */
@@ -44,20 +50,22 @@ import static org.springframework.data.mongodb.core.query.Criteria.where;
 public class AnswerWrites {
 
     private final ReactiveMongoTemplate mongo;
+    private final Duration grace;
 
-    public AnswerWrites(ReactiveMongoTemplate mongo) {
+    public AnswerWrites(ReactiveMongoTemplate mongo, ExamProperties exam) {
         this.mongo = mongo;
+        this.grace = exam.grace();
     }
 
-    /** Ghi một câu từ client. Trả về true nếu ghi được (bài còn IN_PROGRESS, chưa quá hạn nộp và seq mới hơn). */
-    Mono<Boolean> applyOne(AnswerUpdate update, Instant cutoff) {
-        return mongo.updateFirst(beforeDeadline(newerOnly(update), cutoff), set(update), SurveyResponse.class)
+    /** Ghi một câu (chế độ direct). Trả về true nếu ghi được (bài còn IN_PROGRESS, chưa quá hạn nộp và seq mới hơn). */
+    Mono<Boolean> applyOne(AnswerUpdate update) {
+        return mongo.updateFirst(guarded(update), set(update), SurveyResponse.class)
                 .map(result -> result.getMatchedCount() == 1);
     }
 
     /**
      * Consumer ghi cả lô bằng một bulkWrite không theo thứ tự. Trong lô, cùng một câu của cùng một người chỉ giữ lần có
-     * seq lớn nhất: người dùng đổi ý 5 lần trong lúc chờ thì chỉ tốn một lệnh ghi. Không xét hạn nộp (đã nhận trước giờ).
+     * seq lớn nhất: người dùng đổi ý 5 lần trong lúc chờ thì chỉ tốn một lệnh ghi.
      *
      * @return số lệnh thực sự gửi xuống MongoDB (sau khi gộp)
      */
@@ -67,13 +75,13 @@ public class AnswerWrites {
             return Mono.just(0);
         }
         ReactiveBulkOperations bulk = mongo.bulkOps(BulkMode.UNORDERED, SurveyResponse.class);
-        latest.forEach(update -> bulk.updateOne(newerOnly(update), set(update)));
+        latest.forEach(update -> bulk.updateOne(guarded(update), set(update)));
         return bulk.execute().thenReturn(latest.size());
     }
 
     /**
      * Những câu trong {@code candidates} MỚI HƠN document đã đọc (chưa có, hoặc seq lớn hơn); mỗi câu giữ seq lớn nhất.
-     * So trong bộ nhớ, không tốn lệnh nào. Bình thường consumer đã ghi đủ và bản sao của client trùng với server: rỗng.
+     * So trong bộ nhớ, không tốn lệnh nào. Bình thường hàng đợi đã ghi đủ và bản sao của client trùng với server: rỗng.
      */
     static List<AnswerUpdate> newerThan(SurveyResponse current, Collection<AnswerUpdate> candidates) {
         Map<String, SurveyResponse.Answer> saved = current.answersOrEmpty();
@@ -123,16 +131,15 @@ public class AnswerWrites {
         return latest.values();
     }
 
-    private static Query beforeDeadline(Query query, Instant cutoff) {
-        return query.addCriteria(where("deadline").gt(cutoff));
-    }
-
-    /** Chỉ khớp khi bài còn IN_PROGRESS và câu này chưa có, hoặc có nhưng seq nhỏ hơn. */
-    private static Query newerOnly(AnswerUpdate update) {
+    /**
+     * Chỉ khớp khi bài còn IN_PROGRESS, câu được nhận trước hạn nộp + grace, và câu này chưa có hoặc có nhưng seq nhỏ hơn.
+     */
+    private Query guarded(AnswerUpdate update) {
         // questionId đã được đối chiếu với định nghĩa khảo sát (chỉ chứa ký tự an toàn) nên ghép vào đường dẫn được.
         String path = "answers." + update.questionId();
         return new Query(where("_id").is(update.responseId())
                 .and("status").is(ResponseStatus.IN_PROGRESS)
+                .and("deadline").gt(update.at().minus(grace))
                 .orOperator(where(path + ".seq").exists(false), where(path + ".seq").lt(update.seq())));
     }
 

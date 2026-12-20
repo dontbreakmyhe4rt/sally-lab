@@ -1,5 +1,6 @@
 package com.sallylab;
 
+import com.sallylab.config.AutosaveProperties;
 import com.sallylab.response.ResponseService;
 import com.sallylab.response.ResponseStatus;
 import com.sallylab.response.SurveyResponse;
@@ -11,7 +12,6 @@ import reactor.core.publisher.Flux;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
-import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
@@ -20,13 +20,16 @@ import static org.springframework.data.mongodb.core.query.Criteria.where;
 /**
  * Luồng GHI NHIỀU: bắt đầu làm, lưu từng câu ngay khi chọn, nộp bài.
  *
- * <p>Chạy ở chế độ mặc định (autosave {@code buffered}: Redis + stream + bulkWrite). {@link DirectResponseFlowTest}
- * chạy lại đúng các test này ở chế độ {@code direct}: hai chế độ phải cho cùng một hành vi nhìn từ phía người dùng.
+ * <p>Chạy ở chế độ mặc định (autosave {@code buffered}: Redis Stream + bulkWrite). {@link DirectResponseFlowTest}
+ * chạy lại đúng các test này ở chế độ {@code direct}: hai chế độ phải cho cùng KẾT QUẢ trong MongoDB. Khác biệt duy nhất
+ * là phản hồi của request lưu câu: direct báo chính xác ngay (bỏ qua, 409), buffered chỉ báo "đã nhận" và bỏ request lạc
+ * lúc ghi. Chỗ nào khác thì test ghi rõ bằng {@code autosave.buffered()}.
  */
 class ResponseFlowTest extends IntegrationTestBase {
 
     @Autowired ResponseService responses;
     @Autowired MongoCommandLog commands;
+    @Autowired AutosaveProperties autosave;
 
     @Test
     void autosave_outOfOrderRequests_keepTheLatestAnswer() {
@@ -36,8 +39,10 @@ class ResponseFlowTest extends IntegrationTestBase {
 
         // Người dùng chọn A (seq 1) rồi đổi sang B (seq 2), nhưng mạng đưa B tới trước.
         answer(survey, user, "q1", "\"B\"", 2).expectStatus().isOk().expectBody().jsonPath("$.saved").isEqualTo(true);
+        // direct: báo bỏ qua ngay (saved=false, currentSeq=2). buffered: "đã nhận", bị bỏ lúc consumer ghi.
         answer(survey, user, "q1", "\"A\"", 1).expectStatus().isOk()
-                .expectBody().jsonPath("$.saved").isEqualTo(false).jsonPath("$.currentSeq").isEqualTo(2);
+                .expectBody().jsonPath("$.saved").isEqualTo(autosave.buffered());
+        awaitWritten();
 
         // Request cũ đến muộn không đè được câu trả lời mới.
         web.get().uri("/surveys/{id}/responses", survey).header("X-User-Id", user).exchange()
@@ -54,6 +59,7 @@ class ResponseFlowTest extends IntegrationTestBase {
         answer(survey, user, "q1", "\"A\"", 1).expectStatus().isOk();
         answer(survey, user, "q2", "[\"x\", \"z\", \"x\"]", 1).expectStatus().isOk();
         answer(survey, user, "q4", "5", 1).expectStatus().isOk();
+        awaitWritten();   // buffered: đọc bài làm là đọc MongoDB, consumer chậm vài chục mili giây
 
         web.get().uri("/surveys/{id}/responses", survey).header("X-User-Id", user).exchange()
                 .expectBody()
@@ -75,9 +81,14 @@ class ResponseFlowTest extends IntegrationTestBase {
     }
 
     @Test
-    void autosave_beforeStarting_isRejected() {
+    void autosave_beforeStarting_writesNothing() {
         String survey = createOpenSurvey("Chưa bắt đầu");
-        answer(survey, newUser(), "q1", "\"A\"", 1).expectStatus().isEqualTo(409);
+        String user = newUser();
+        // direct: 409. buffered: không đọc MongoDB khi nhận nên chỉ báo "đã nhận"; consumer không tạo bài làm (không upsert).
+        answer(survey, user, "q1", "\"A\"", 1).expectStatus().isEqualTo(autosave.buffered() ? 200 : 409);
+        awaitWritten();
+
+        assertThat(stored(survey, user)).isNull();
     }
 
     @Test
@@ -159,10 +170,13 @@ class ResponseFlowTest extends IntegrationTestBase {
 
         // Nộp lần 2 trả kết quả cũ, không ghi lại: thời điểm nộp không đổi.
         assertThat(second.submittedAt()).isEqualTo(first.submittedAt());
-        // Đã nộp thì không sửa được; câu trả lời giữ nguyên bản cuối trước khi nộp.
-        answer(survey, user, "q1", "\"A\"", 2).expectStatus().isEqualTo(409);
-        assertThat(second.answersOrEmpty().get("q1").value()).isEqualTo("C");
-        assertThat(second.answersOrEmpty().get("q4").value()).isEqualTo(4);
+
+        // Đã nộp thì không sửa được (direct: 409; buffered: "đã nhận" nhưng consumer bỏ vì bài không còn IN_PROGRESS).
+        answer(survey, user, "q1", "\"A\"", 2).expectStatus().isEqualTo(autosave.buffered() ? 200 : 409);
+        awaitWritten();
+        SurveyResponse after = stored(survey, user);
+        assertThat(after.answersOrEmpty().get("q1").value()).isEqualTo("C");
+        assertThat(after.answersOrEmpty().get("q4").value()).isEqualTo(4);
     }
 
     @Test
@@ -174,8 +188,8 @@ class ResponseFlowTest extends IntegrationTestBase {
         answer(survey, user, "q3", "\"góp ý\"", 1).expectStatus().isOk();
         answer(survey, user, "q4", "5", 1).expectStatus().isOk();
         // buffered: chờ consumer ghi xong (những lệnh đó là của autosave, không tính vào lần nộp).
-        await().atMost(Duration.ofSeconds(10)).until(() ->
-                stored(survey, user).answersOrEmpty().keySet().containsAll(List.of("q1", "q3", "q4")));
+        awaitWritten();
+        assertThat(stored(survey, user).answersOrEmpty()).containsOnlyKeys("q1", "q3", "q4");
         long before = commands.writesMentioning(SurveyResponse.idOf(survey, user));
 
         // Client gửi CẢ danh sách câu trả lời, trùng với server: so trong bộ nhớ, không câu nào phải ghi thêm.
@@ -183,7 +197,7 @@ class ResponseFlowTest extends IntegrationTestBase {
                 {"q1": {"value": "A", "seq": 1}, "q3": {"value": "góp ý", "seq": 1}, "q4": {"value": 5, "seq": 1}}""")
                 .expectStatus().isOk().expectBody().jsonPath("$.status").isEqualTo("SUBMITTED");
 
-        // Một findAndModify duy nhất đổi trạng thái (thay vì một lệnh cho mỗi câu trong bản nháp và bản sao).
+        // Một findAndModify duy nhất đổi trạng thái (thay vì một lệnh cho mỗi câu trong bản sao).
         assertThat(commands.writesMentioning(SurveyResponse.idOf(survey, user)) - before).isEqualTo(1);
     }
 
@@ -247,9 +261,12 @@ class ResponseFlowTest extends IntegrationTestBase {
         setDeadline(survey, user, Instant.now().minusSeconds(1));
         answer(survey, user, "q1", "\"A\"", 1).expectStatus().isOk();
 
-        // Quá hạn nộp + grace: từ chối. (Hoặc job tự nộp đã nộp bài: cũng 409.)
+        // Quá hạn nộp + grace (hoặc job tự nộp đã nộp bài): không được ghi. direct: 409; buffered: consumer bỏ.
         setDeadline(survey, user, Instant.now().minusSeconds(60));
-        answer(survey, user, "q1", "\"B\"", 2).expectStatus().isEqualTo(409);
+        answer(survey, user, "q1", "\"B\"", 2).expectStatus().isEqualTo(autosave.buffered() ? 200 : 409);
+        awaitWritten();
+
+        assertThat(stored(survey, user).answersOrEmpty().get("q1").value()).isEqualTo("A");
     }
 
     @Test

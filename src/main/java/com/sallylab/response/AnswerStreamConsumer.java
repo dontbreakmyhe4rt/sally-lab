@@ -37,7 +37,7 @@ import java.util.UUID;
  * <h2>Vì sao gom ghi làm tăng sức chịu tải</h2>
  * 5.000 lần lưu/giây ghi thẳng = 5.000 lượt gửi qua mạng, 5.000 lần MongoDB xử lý và ghi nhật ký. Gom 500 câu một lô
  * còn khoảng 10 lần bulkWrite/giây; người dùng đổi ý nhiều lần trong một lô thì chỉ còn một lệnh. Đổi lại: MongoDB có
- * dữ liệu chậm hơn vài chục mili giây (bản nháp trên Redis che khoảng trễ đó, xem {@link AnswerDraft}).
+ * dữ liệu chậm hơn vài chục mili giây; lúc nộp bài thì chờ hàng đợi ghi xong (xem {@link AnswerQueue}).
  *
  * <h2>Không mất, không ghi sai</h2>
  * <ul>
@@ -68,18 +68,18 @@ public class AnswerStreamConsumer {
     private final ReactiveStringRedisTemplate redis;
     private final ReactiveStreamOperations<String, String, String> streams;
     private final AnswerWrites writes;
-    private final AnswerDraft draft;
+    private final AnswerQueue queue;
     private final AutosaveProperties props;
     /** Tên consumer: mỗi instance một tên. Instance khởi động lại có tên mới, bản ghi dở của tên cũ được reclaim. */
     private final String consumerName = "consumer-" + UUID.randomUUID().toString().substring(0, 8);
     private Disposable loop;
 
-    public AnswerStreamConsumer(ReactiveStringRedisTemplate redis, AnswerWrites writes, AnswerDraft draft,
+    public AnswerStreamConsumer(ReactiveStringRedisTemplate redis, AnswerWrites writes, AnswerQueue queue,
                                 AutosaveProperties props) {
         this.redis = redis;
         this.streams = redis.opsForStream();
         this.writes = writes;
-        this.draft = draft;
+        this.queue = queue;
         this.props = props;
     }
 
@@ -212,7 +212,7 @@ public class AnswerStreamConsumer {
         return new AnswerUpdate(
                 require(fields, "rid"),
                 require(fields, "qid"),
-                draft.fromJson(require(fields, "v")),
+                queue.fromJson(require(fields, "v")),
                 Long.parseLong(require(fields, "seq")),
                 Instant.ofEpochMilli(Long.parseLong(require(fields, "t"))));
     }

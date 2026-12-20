@@ -18,8 +18,9 @@ import static org.springframework.data.mongodb.core.query.Criteria.where;
  * Nộp hộ bài của người bỏ dở (đóng tab, mất mạng, client không kịp tự nộp lúc hết giờ).
  *
  * <p>Mỗi lượt tìm tối đa {@code auto-submit-batch-size} bài {@code IN_PROGRESS} có {@code deadline < bây giờ − grace}
- * (index {@code status_deadline}, bài quá hạn lâu nhất trước), rồi nộp từng bài như khi người dùng bấm nộp: đẩy bản
- * nháp xuống MongoDB, đổi trạng thái. Chờ hết grace mới nộp hộ: trong grace client vẫn có thể tự nộp kèm bản sao.
+ * (index {@code status_deadline}, bài quá hạn lâu nhất trước), rồi nộp từng bài: đổi trạng thái với những câu MongoDB
+ * đang có. Chờ hết grace mới nộp hộ: trong grace client vẫn có thể tự nộp kèm bản sao. Chế độ buffered: bài nào mà hàng
+ * đợi còn câu nhận trước hạn nộp + grace chưa ghi thì để lượt sau (xem {@link ResponseService#autoSubmit}).
  *
  * <p>Mọi instance đều chạy job này. Không cần khóa phân tán: việc đổi trạng thái là update có điều kiện
  * {@code IN_PROGRESS}, nên hai instance nộp cùng một bài thì chỉ một bên ghi, bên kia nhận lại bài đã nộp. Cái giá là

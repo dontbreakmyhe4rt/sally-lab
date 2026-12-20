@@ -32,11 +32,11 @@ flowchart LR
     ADM -->|SET lúc mở, DEL lúc đóng| RSV
 
     RS -->|đọc định nghĩa| SC
-    RS -->|Lua SAVE| DR[(Redis<br/>draft:id)]
-    RS -->|XADD trong cùng script| ST[(Redis<br/>answers:stream)]
+    RS -->|save: XADD, kèm at| ST[(Redis<br/>answers:stream)]
+    RS -->|submit: XRANGE, chờ hàng đợi| ST
     ST --> CON[AnswerStreamConsumer]
     CON -->|bulkWrite 500 câu| MR[(MongoDB<br/>responses)]
-    RS -->|submit: 1 findAndModify<br/>câu còn thiếu + SUBMITTED| MR
+    RS -->|start, đọc lại bài, submit: 1 findAndModify<br/>câu còn thiếu + SUBMITTED| MR
 
     AS[AutoSubmitter<br/>10s/lần] -->|bài quá hạn + grace| RS
 ```
@@ -120,7 +120,6 @@ sequenceDiagram
     participant RS as ResponseService
     participant SC as SurveyCache
     participant M as MongoDB
-    participant D as Redis draft:id
 
     C->>RS: POST /surveys/id/responses
     RS->>SC: get(surveyId)
@@ -128,14 +127,15 @@ sequenceDiagram
     RS->>M: upsert _id = surveyId:userId<br/>$setOnInsert status, startedAt,<br/>deadline = min(bây giờ + timeLimit, closesAt)
     Note over RS,M: Gọi lại bao nhiêu lần cũng một document,<br/>deadline chỉ ghi lần đầu
     RS->>M: findById
-    RS->>D: REHYDRATE nếu chưa có<br/>(_status, _deadline, các câu đã lưu)
-    RS->>D: đọc bản nháp, gộp với MongoDB
     RS-->>C: bài làm + deadline (giao diện đếm ngược)
 ```
 
+Chỉ MongoDB, không có gì trên Redis theo từng bài làm. Tải lại trang (`GET .../responses`) cũng chỉ đọc MongoDB; câu
+vừa lưu vài chục mili giây trước có thể chưa có, client tự gộp với các câu nó đang giữ.
+
 ## 5. Lưu một câu (ghi nhiều)
 
-`ResponseService#saveAnswer` → `#saveToDraft` → `AnswerDraft#save` (script Lua `SAVE`).
+`ResponseService#saveAnswer` → `#enqueue` → `AnswerQueue#enqueue`.
 
 ```mermaid
 sequenceDiagram
@@ -143,38 +143,25 @@ sequenceDiagram
     participant C as Client
     participant RS as ResponseService
     participant SC as SurveyCache
-    participant D as Redis (1 script Lua)
+    participant ST as Redis answers:stream
     participant M as MongoDB
 
     C->>RS: PUT .../answers/qid {value, seq}
     RS->>SC: get(surveyId): câu hỏi, lựa chọn hợp lệ
     RS->>RS: AnswerValidator (sai thì 400)
-    RS->>D: EVAL SAVE(draft, stream, qid, seq, value,<br/>cutoff = bây giờ - grace)
-    Note over D: Nguyên khối, không request nào chen vào:<br/>1. có bản nháp?<br/>2. _status = IN_PROGRESS?<br/>3. _deadline >= cutoff?<br/>4. seq mới > seq trong a:qid?<br/>5. HSET a:qid = seq|thời điểm|giá trị + XADD answers:stream
-    alt 0: đã lưu
-        D-->>RS: 0
-        RS-->>C: 200 saved = true
-    else Số dương: request cũ đến muộn
-        D-->>RS: seq đang lưu
-        RS-->>C: 200 saved = false
-    else -1: không có bản nháp
-        RS->>M: findById
-        alt Đã nộp
-            RS-->>C: 409 (không dựng lại bản nháp)
-        else Còn làm
-            RS->>D: REHYDRATE rồi chạy lại SAVE
-        end
-    else -2: đã nộp
-        RS-->>C: 409
-    else -3: quá hạn nộp + grace
-        RS-->>C: 409 Đã hết giờ
+    RS->>RS: at = giờ server lúc nhận
+    alt Bình thường
+        RS->>ST: XADD rid, qid, seq, v, t = at
+        RS-->>C: 200 saved = true ("đã nhận")
+        Note over RS,ST: Không đọc gì, không kiểm tra seq hay trạng thái ở đây.<br/>Mọi kiểm tra nằm trong câu update của consumer (sơ đồ 6).
     else Redis lỗi
-        RS->>M: updateFirst có điều kiện<br/>(IN_PROGRESS, deadline, seq)
+        RS->>M: updateFirst có điều kiện<br/>(IN_PROGRESS, deadline > at - grace, seq)
         RS-->>C: 200 (chậm hơn nhưng không mất)
     end
 ```
 
-Chế độ `direct`: bỏ Redis, mỗi lần lưu là một `updateFirst` có điều kiện trên MongoDB (`AnswerWrites#applyOne`).
+Chế độ `direct`: bỏ Redis, mỗi lần lưu là một `updateFirst` với cùng điều kiện (`AnswerWrites#applyOne`), nên trả lời
+chính xác ngay: `saved = false` cho request cũ, 409 khi đã nộp, hết giờ hay chưa bắt đầu.
 
 ## 6. Consumer gom lô ghi MongoDB
 
@@ -194,8 +181,8 @@ sequenceDiagram
         ST-->>CO: bản ghi
         CO->>W: applyAll(các câu)
         W->>W: mỗi câu của mỗi người giữ seq lớn nhất
-        W->>M: bulkWrite UNORDERED<br/>mỗi lệnh: IN_PROGRESS và seq mới hơn
-        Note over W,M: Điều kiện seq làm lệnh GIAO HOÁN:<br/>thứ tự nào cũng đúng, ghi lại cũng đúng
+        W->>M: bulkWrite UNORDERED<br/>mỗi lệnh: IN_PROGRESS, deadline > t - grace, seq mới hơn
+        Note over W,M: Điều kiện seq làm lệnh GIAO HOÁN: thứ tự nào cũng đúng, ghi lại cũng đúng.<br/>So hạn nộp với t (lúc nhận), không với lúc ghi: consumer chậm cũng không sai.<br/>Request lạc (cũ hơn, sau khi nộp, sau giờ) khớp 0 document: bị bỏ.
         M-->>CO: xong
         CO->>ST: XACK + XDEL (SAU khi ghi)
     end
@@ -215,45 +202,34 @@ sequenceDiagram
 
 ## 7. Nộp bài
 
-`ResponseService#submit` → `#submitAnswers` → `#finish`; `AnswerWrites#newerThan`, `#submit`.
+`ResponseService#submit` → `AnswerQueue#awaitWrittenUpTo` → `#finish`; `AnswerWrites#newerThan`, `#submit`.
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant C as Client
     participant RS as ResponseService
-    participant D as Redis draft:id
+    participant ST as Redis answers:stream
     participant M as MongoDB
 
     C->>RS: POST .../submit {answers: CẢ danh sách}
-    RS->>RS: kiểm tra bản sao như autosave (sai thì 400, bài không bị khóa)
-    RS->>D: FREEZE: _status = SUBMITTING (từ đây lưu câu bị 409)
-    alt Không có bản nháp
-        RS->>M: findById
-        alt Đã nộp hoặc chưa bắt đầu
-            RS-->>C: 200 kết quả cũ / 404
-        else Còn IN_PROGRESS
-            RS->>D: REHYDRATE rồi FREEZE
-        end
+    RS->>RS: kiểm tra bản sao như autosave (sai thì 400)
+    loop Tới khi rỗng, mỗi 50ms, tối đa 2 giây (quá thì 503)
+        RS->>ST: XRANGE answers:stream - now COUNT 1
+        Note over RS,ST: ID của stream = mili giây Redis nhận.<br/>Consumer xóa bản ghi khi đã ghi xong.<br/>Rỗng = mọi câu nhận trước lúc nộp đã ở MongoDB.<br/>Bình thường rỗng ngay lần đầu. Redis lỗi thì bỏ qua bước này.
     end
-    par Đọc MỘT lần
-        RS->>M: findById (document hiện tại)
-    and
-        RS->>D: HGETALL (câu có thể chưa xuống MongoDB)
-    end
-    RS->>RS: so TRONG BỘ NHỚ: câu trong bản nháp hoặc bản sao<br/>có seq lớn hơn MongoDB (bản sao chỉ tính khi chưa quá deadline + grace)<br/>bình thường: 0 câu
+    RS->>M: findById (đọc MỘT lần)
+    RS->>RS: so TRONG BỘ NHỚ: câu trong bản sao có seq lớn hơn MongoDB<br/>(chỉ tính khi chưa quá deadline + grace)<br/>bình thường: 0 câu
     RS->>RS: còn trong giờ thì đủ câu bắt buộc? (thiếu thì 400)
     RS->>M: MỘT findAndModify: $set câu còn thiếu + SUBMITTED<br/>điều kiện IN_PROGRESS và seq của từng câu được ghi
     alt Không khớp (consumer vừa ghi chen vào)
         RS->>M: đọc lại, tính lại (tối đa 3 lần, rồi 503)
     end
-    RS->>D: DEL bản nháp (giải phóng bộ nhớ)
     RS-->>C: 200 SUBMITTED
-    Note over RS,D: Lỗi ở bất kỳ bước nào: UNFREEZE để sửa tiếp.<br/>Khóa TRƯỚC, xóa SAU: xóa trước thì một lần lưu chen vào<br/>sẽ dựng lại bản nháp IN_PROGRESS và bị mất.
+    Note over RS,M: Câu đến SAU lúc nộp: consumer ghi với điều kiện IN_PROGRESS, khớp 0 document.
 ```
 
-Mỗi lần nộp: 2 lệnh Redis + 1 lần đọc + **1 lần ghi** MongoDB, dù client gửi cả danh sách câu trả lời. Job nộp hộ đi
-đúng luồng này, không có bản sao: câu còn trong hàng đợi được lấy từ bản nháp.
+Mỗi lần nộp: 1 lệnh Redis + 1 lần đọc + **1 lần ghi** MongoDB, dù client gửi cả danh sách câu trả lời.
 
 ## 8. Hết giờ và nộp hộ
 
@@ -263,7 +239,7 @@ Mỗi lần nộp: 2 lệnh Redis + 1 lần đọc + **1 lần ghi** MongoDB, d�
 flowchart LR
     S([startedAt]) -->|làm bài| DL([deadline =<br/>min startedAt + timeLimit, closesAt])
     DL -->|grace 30s:<br/>vẫn nhận lưu câu và bản sao| G([deadline + grace])
-    G -->|sau mốc này| X[lưu câu: 409<br/>bản sao: bỏ qua<br/>nộp: không đòi câu bắt buộc]
+    G -->|sau mốc này| X[câu nhận sau mốc: không được ghi<br/>bản sao: bỏ qua<br/>nộp: không đòi câu bắt buộc]
     G -->|chưa ai nộp| AS[AutoSubmitter nộp hộ]
 ```
 
@@ -279,6 +255,7 @@ sequenceDiagram
         M-->>J: các bài bỏ dở
         par Tối đa 8 bài song song
             J->>RS: autoSubmit(bài)
+            RS->>RS: stream còn bản ghi ID ≤ deadline + grace?<br/>còn thì bỏ qua, lượt sau thử lại (không chờ trong job)
             RS->>RS: như nộp thường (sơ đồ 7), không có bản sao,<br/>không đòi câu bắt buộc
         end
         Note over J,RS: Hai instance nộp cùng một bài:<br/>điều kiện IN_PROGRESS để một bên thắng
@@ -303,20 +280,8 @@ stateDiagram-v2
     }
 ```
 
-```mermaid
-stateDiagram-v2
-    direction LR
-    state "Bản nháp trên Redis (_status)" as D {
-        [*] --> IN_PROGRESS: start / rehydrate (bài chưa nộp)
-        IN_PROGRESS --> SUBMITTING: FREEZE khi nộp
-        SUBMITTING --> IN_PROGRESS: UNFREEZE khi nộp lỗi
-        SUBMITTING --> [*]: nộp xong, DEL
-        IN_PROGRESS --> [*]: hết hạn lúc deadline + 10 phút
-    }
-```
-
-Bài làm trên MongoDB chỉ có `IN_PROGRESS → SUBMITTED`, bằng một `findAndModify` có điều kiện. Bài đã nộp không bao giờ
-được dựng lại bản nháp.
+Bài làm trên MongoDB chỉ có `IN_PROGRESS → SUBMITTED`, bằng một `findAndModify` có điều kiện. Không có trạng thái
+nào khác của bài làm trên Redis: stream chỉ chứa các câu đang chờ ghi.
 
 ## 10. Lớp bảo vệ trên một request
 

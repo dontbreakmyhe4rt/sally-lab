@@ -29,7 +29,7 @@ Dữ liệu **nhỏ, đọc cực nhiều, ai đọc cũng như nhau, và bất 
 
 - **Vì sao không chỉ Redis:** mọi lượt mở form VÀ mọi lần lưu câu (phải đọc câu hỏi để kiểm tra) đọc **cùng một key**.
   Một key nằm trên một node, thêm node không chia được tải. 25.000 lần/giây × 4KB ≈ 100MB/s (~800Mbps) ra từ một node,
-  sát trần card mạng 1Gbps; lại tranh tài nguyên với stream và bản nháp của đường ghi. Các cách chữa hot key (đọc
+  sát trần card mạng 1Gbps; lại tranh tài nguyên với stream của đường ghi. Các cách chữa hot key (đọc
   replica, nhân bản key, client-side caching) rốt cuộc đều là giữ một bản trong JVM.
 - **Vì sao vẫn có Redis sau Caffeine, và ghi sẵn ngay lúc phát hành:** khảo sát do người dùng soạn rồi phát hành, nên
   lúc phát hành là lúc biết chắc dữ liệu cuối cùng. Ghi vào Redis ngay lúc đó (write-through khi publish):
@@ -59,7 +59,7 @@ dựng cả bean quản lý cache vì chỉ có một, hai cache.
 Không dùng `@Cacheable` vì với Mono, gộp tải và kết quả rỗng nằm khuất trong proxy, khó thấy và khó test.
 
 Phân biệt với phía ghi: cache trong JVM chỉ giải bài toán **đọc**. Câu trả lời của người dùng thì cần chỗ dùng chung và
-bền (Redis Stream rồi MongoDB): gom trong bộ nhớ JVM thì instance chết là mất, và instance khác không đọc được bản nháp.
+bền (Redis Stream rồi MongoDB): gom trong bộ nhớ JVM thì instance chết là mất.
 
 ## 3. Cache stampede xử lý thế nào?
 
@@ -77,11 +77,12 @@ Lab có cả hai, chọn bằng `sally.autosave.mode`, và một bộ test hành
 
 | | `direct`: ghi thẳng MongoDB | `buffered`: Redis Stream rồi `bulkWrite` (mặc định) |
 |---|---|---|
-| Mỗi lần lưu | Một update có điều kiện, ~1–5ms | Một script Lua trên Redis, dưới 1ms |
+| Mỗi lần lưu | Một update có điều kiện, ~1–5ms | Một lệnh `XADD`, dưới 1ms |
 | Số lần ghi MongoDB | Bằng số lần lưu | 500 câu/lô thành một `bulkWrite`; đổi ý nhiều lần trong lô chỉ còn một lệnh |
 | Độ bền | Ghi xong là bền | Phụ thuộc Redis (AOF `everysec`: mất tối đa ~1 giây khi Redis sập) |
-| Đọc lại bài | Đọc MongoDB | MongoDB gộp với bản nháp trên Redis |
-| Độ phức tạp | Thấp | Consumer group, nhận lại bản ghi, dead-letter, nộp bài phải đẩy hết hàng đợi |
+| Phản hồi khi lưu | Chính xác: đã lưu, request cũ, đã nộp, hết giờ | Chỉ "đã nhận"; request lạc bị bỏ lúc ghi |
+| Đọc lại bài | Đọc MongoDB | Đọc MongoDB (có thể chậm vài chục mili giây; client tự gộp) |
+| Độ phức tạp | Thấp | Consumer group, nhận lại bản ghi, dead-letter, nộp bài phải chờ hàng đợi |
 
 Câu trả lời mẫu:
 
@@ -93,36 +94,49 @@ Câu trả lời mẫu:
 
 Giảm số lần ghi từ phía client cũng quan trọng: **debounce** ô tự luận (gõ xong 500ms–1s mới gửi).
 
-### 4a. Gom ghi thì người dùng tải lại trang có thấy câu vừa chọn không?
+### 4a. Gom ghi thì kiểm tra seq, trạng thái, hạn nộp ở đâu? Tải lại trang có thấy câu vừa chọn không?
 
-Có. Script Lua ghi cùng lúc vào **bản nháp** (`draft:{surveyId:userId}`, một hash) và stream. Đọc bài làm = MongoDB gộp với
-bản nháp, lấy câu có `seq` lớn hơn. Đây là read-your-writes khi ghi bất đồng bộ.
+Tất cả nằm trong **câu update của consumer**: `IN_PROGRESS`, seq mới hơn, `deadline > at − grace`, với `at` là giờ
+server lúc NHẬN request (đi kèm bản ghi trong stream). Vì so với `at` chứ không với lúc ghi, consumer chậm bao lâu cũng
+đúng. Request lạc (cũ hơn, sau khi nộp, sau giờ) vẫn nhận 200 "đã nhận" rồi bị bỏ lúc ghi; giao diện đã khóa khi nộp
+hoặc hết giờ nên việc này hiếm và vô hại. Client tự đặt seq nên không cần server báo "request cũ".
+
+Tải lại trang đọc MongoDB. Câu vừa chọn vài chục mili giây trước có thể chưa có, nhưng client vốn giữ mọi câu của nó (để
+gửi kèm khi nộp) nên tự gộp. Tải lại trang hiếm, không đáng giữ thêm một bản nháp trên Redis.
+
+**Vì sao bỏ bản nháp?** Phiên bản đầu có một hash `draft:{bài làm}` trên Redis: script Lua kiểm tra trước rồi ghi bản nháp
++ XADD, đọc bài làm thì gộp bản nháp. Nó đem lại phản hồi tức thì và read-your-writes, nhưng tốn bộ nhớ theo số người ×
+số câu, và là một bản dữ liệu nữa phải giữ khớp: dựng lại khi mất, khóa khi nộp, xóa sau khi nộp, thứ tự khóa/xóa sai là
+mất câu. Đổi lấy hai thứ client đã tự làm được thì không đáng. Bỏ đi, Redis chỉ còn stream: bộ nhớ tỉ lệ với độ trễ của
+consumer, không theo số người.
 
 ### 4b. Nộp bài khi câu trả lời còn nằm trong hàng đợi?
 
-Bốn bước, thứ tự là quan trọng:
-1. **Khóa** bản nháp (`SUBMITTING`): từ đây mọi lần lưu bị từ chối ngay trên Redis.
-2. Đọc document MongoDB và bản nháp **một lần**, so trong bộ nhớ với bản sao của client: lấy những câu có `seq` lớn hơn
-   MongoDB. Bình thường consumer đã ghi đủ: không có câu nào.
+Phải chắc mọi câu nhận **trước lúc nộp** đã xuống MongoDB rồi mới đọc. Không cần lưu gì thêm để biết điều đó:
+- ID của bản ghi Redis Stream bắt đầu bằng mili giây Redis nhận nó; consumer xóa bản ghi (XDEL) ngay khi đã ghi.
+- Nên "không còn bản ghi ID ≤ lúc nộp" (`XRANGE answers:stream - <now> COUNT 1` rỗng) = mọi câu nhận trước lúc nộp đã ở
+  MongoDB (hoặc đã vào dead-letter).
+
+Các bước:
+1. Chờ điều kiện trên, hỏi lại mỗi 50ms, tối đa 2 giây rồi 503 (client thử lại trong grace). Bình thường đúng ngay lần
+   hỏi đầu. Redis lỗi thì bỏ qua bước này: lúc đó autosave cũng đang ghi thẳng MongoDB, và còn bản sao của client.
+2. Đọc document **một lần**, so trong bộ nhớ với bản sao của client: lấy những câu có `seq` lớn hơn MongoDB. Bình
+   thường không có câu nào.
 3. **Một** `findAndModify`: `$set` các câu còn thiếu + `IN_PROGRESS → SUBMITTED`, điều kiện `IN_PROGRESS` và `seq` của
-   từng câu được ghi. Không khớp (consumer vừa ghi chen vào) thì đọc lại và tính lại.
-4. **Xóa** bản nháp. Lần lưu đến muộn đọc MongoDB, thấy SUBMITTED, bị từ chối; bản nháp không được dựng lại.
+   từng câu được ghi. Không khớp (consumer vừa ghi chen vào) thì đọc lại và tính lại, tối đa 3 lần.
 
-Bản ghi của bài này còn trong stream sẽ được consumer ghi sau, nhưng điều kiện `status = IN_PROGRESS` làm chúng khớp 0
-document; chúng đã có trong bản nháp nên đã được ghi ở bước 3. Lỗi ở bước nào (thiếu câu bắt buộc, MongoDB lỗi) thì mở
-khóa.
+Câu đến SAU lúc nộp thì consumer ghi vào bài đã SUBMITTED: điều kiện `IN_PROGRESS` làm nó khớp 0 document.
 
-**Khóa trước, xóa sau.** Xóa bản nháp ngay từ đầu thì một lần lưu chen vào sẽ không thấy bản nháp, dựng lại từ MongoDB
-(vẫn IN_PROGRESS), được báo 200, rồi consumer ghi câu đó thì bị chặn vì bài đã nộp: mất câu đã báo lưu.
+Job nộp hộ thì không chờ: hỏi đúng điều kiện đó với mốc `deadline + grace` (câu nhận sau mốc này đằng nào cũng bị bỏ);
+chưa xong thì để lượt sau 10 giây.
+
+Đánh đổi: stream dùng chung, nên khi consumer bị dồn việc thì người nộp chờ cả phần của người khác, bằng đúng độ trễ
+của consumer. Đó cũng là con số cần theo dõi (độ dài stream, tuổi bản ghi cũ nhất).
 
 **Gửi kèm cả danh sách câu trả lời có làm nghẽn lúc hết giờ không?** Không, nếu không biến mỗi câu thành một lệnh ghi.
 Mỗi bài vài KB, 10.000 bài trong 30 giây grace chỉ khoảng 1MB/s. Thứ đắt là lệnh ghi; so trong bộ nhớ thì mỗi lần nộp
 chỉ 1 lần đọc + 1 lần ghi, nhẹ ở ghi, phần còn lại là đọc theo `_id` (rất rẻ). Phía client: hết giờ thì khóa giao diện
 rồi nộp sau một độ trễ ngẫu nhiên vài giây để rải tải trong grace.
-
-**Bản nháp có làm phình Redis không?** Một trường cho mỗi câu (`"seq|thời điểm|giá trị"`), khoảng 3KB cho bài 50 câu;
-hết hạn theo hạn nộp; xóa ngay khi nộp. Bộ nhớ tỉ lệ với số người **đang làm bài**: 100.000 người cùng lúc khoảng
-300MB. Không bật eviction cho dữ liệu này: đây là câu trả lời chưa bền, không phải cache.
 
 ### 4c. Consumer chết giữa chừng?
 
@@ -135,24 +149,24 @@ hết hạn theo hạn nộp; xóa ngay khi nộp. Bộ nhớ tỉ lệ với s�
 ### 4d. Redis sập thì sao?
 
 Lưu câu trả lời tự chuyển sang ghi thẳng MongoDB. An toàn vì điều kiện `seq` nằm trong câu update của MongoDB: Redis trở
-lại, bản ghi cũ trong stream hay bản nháp cũ có seq nhỏ hơn đều không đè được câu đã ghi thẳng.
+lại, bản ghi cũ trong stream có seq nhỏ hơn không đè được câu đã ghi thẳng.
 
 ### 4e. Vậy gom ghi có đảm bảo không mất dữ liệu không?
 
-Không tuyệt đối, và phải nói thẳng: server trả 200 khi câu mới nằm trên Redis. Nếu Redis mất dữ liệu trước khi consumer
+Không tuyệt đối, và phải nói thẳng: server trả 200 khi câu mới nằm trong stream trên Redis. Nếu Redis mất dữ liệu trước khi consumer
 ghi xuống MongoDB thì câu đó mất:
 - Redis chết, AOF `everysec`: mất tối đa ~1 giây ghi.
 - Master chết, chuyển sang replica (sao chép bất đồng bộ): mất phần replica chưa nhận.
 
-Các trường hợp khác đều đã chặn: consumer chết (giao lại), ghi lặp (điều kiện seq), MongoDB sập lâu (dead-letter, và
-nộp bài vẫn đẩy từ bản nháp), bị 429/503 (server không báo thành công).
+Các trường hợp khác đều đã chặn: consumer chết (giao lại), ghi lặp (điều kiện seq), MongoDB sập lâu (bản ghi nằm chờ trong
+stream rồi được giao lại; lỗi quá 10 lần thì vào dead-letter), bị 429/503 (server không báo thành công).
 
 **Cách bịt: đối chiếu đầu-cuối (end-to-end).** Trình duyệt luôn giữ đủ câu trả lời trên màn hình. Khi nộp, client gửi
-kèm bản sao `{qid: {value, seq}}`. Server kiểm tra hợp lệ như autosave, rồi ghi chung một bulkWrite với bản nháp bằng
-CÙNG điều kiện seq:
+kèm bản sao `{qid: {value, seq}}`. Server kiểm tra hợp lệ như autosave, so trong bộ nhớ với MongoDB, ghi phần thiếu
+cùng lệnh đổi trạng thái, với CÙNG điều kiện seq:
 - Câu server chưa có: được bổ sung.
 - Câu server có bản mới hơn hoặc bằng (tab cũ, client lạc hậu): giữ nguyên.
-- Bản sao sai: 400 trước khi khóa bài, người dùng sửa tiếp được.
+- Bản sao sai: 400, bài chưa nộp, người dùng sửa tiếp được.
 
 Vì sao không chỉ bật `appendfsync always` hay `WAIT`? `always` làm mỗi lần ghi chờ đĩa, mất phần lớn lợi ích của Redis;
 `WAIT` chỉ giảm rủi ro khi chuyển sang replica, không loại bỏ được (Redis không đồng thuận như `w:majority`). Đối chiếu
@@ -298,13 +312,13 @@ Nguyên tắc: **lớp rẻ chặn trước**. Không tốn một lệnh Redis c
 - **Hạn nộp riêng mỗi bài, theo giờ server:** `deadline = min(startedAt + timeLimit, closesAt)`, ghi bằng `$setOnInsert`
   lúc bắt đầu. Không tin đồng hồ client; tải lại trang không làm đồng hồ chạy lại. API trả `deadline` để giao diện tự
   đếm ngược.
-- **Chặn ghi ngay trong lệnh ghi:** buffered thì script Lua so `_deadline` trong bản nháp cùng lúc với trạng thái và seq;
-  direct thì điều kiện `deadline > now − grace` nằm trong câu update. Không có khoảng hở giữa kiểm tra và ghi.
+- **Chặn ghi ngay trong lệnh ghi:** mỗi câu mang `at` = giờ server lúc nhận; điều kiện `deadline > at − grace` nằm
+  trong câu update (direct ghi ngay, buffered thì consumer ghi sau). Không có khoảng hở giữa kiểm tra và ghi, và consumer
+  ghi muộn bao lâu cũng không làm mất câu nhận trong giờ.
 - **Grace (30 giây):** request gửi trước giờ nhưng đến muộn vì mạng vẫn được nhận. Không có nó, câu cuối thí sinh chọn
-  sát giờ bị mất. Câu đã được Redis nhận trước giờ thì consumer ghi xuống lúc nào cũng được: điều kiện hạn nộp chỉ áp
-  cho câu đến thẳng từ client.
+  sát giờ bị mất.
 - **Hết giờ thì nộp những gì có:** không đòi đủ câu bắt buộc. Client tự nộp kèm bản sao; người bỏ dở (đóng tab, mất mạng)
-  thì job `AutoSubmitter` nộp hộ sau grace. Mọi instance cùng chạy job, không khóa phân tán: đổi trạng thái là update có
+  thì job `AutoSubmitter` nộp hộ sau grace, khi hàng đợi đã ghi xong các câu nhận trước `deadline + grace`. Mọi instance cùng chạy job, không khóa phân tán: đổi trạng thái là update có
   điều kiện `IN_PROGRESS`, hai bên nộp cùng bài thì một bên thắng.
 - **Đỉnh tải thật là lúc hết giờ, và biết trước:** 10.000 người thi cùng ca thì đúng giờ cả ca nộp trong vài giây.
   - nhận nộp tới `deadline + grace`, nên tải trải ra 30 giây (~330 lượt/giây thay vì 10.000 trong một giây);
@@ -313,7 +327,7 @@ Nguyên tắc: **lớp rẻ chặn trước**. Không tốn một lệnh Redis c
   - biết trước giờ cao điểm nên tăng số instance trước giờ kết thúc ca.
 
 > "Bài thi có hạn chót cố định nên trạng thái suy ra từ đồng hồ; bản cache bất biến hoàn toàn. Mỗi bài có `deadline` riêng
-> theo giờ server, kiểm tra ngay trong script Lua và trong điều kiện update, kèm grace cho độ trễ mạng. Đỉnh tải thật là
+> theo giờ server; mỗi câu mang giờ nhận, điều kiện hạn nộp nằm trong câu update, kèm grace cho độ trễ mạng. Đỉnh tải thật là
 > lúc hết giờ: tôi trải nó ra trong grace, trả 503 kèm Retry-After để client thử lại, có job nộp hộ người bỏ dở, và không
 > để rate limit chặn việc nộp bài."
 
